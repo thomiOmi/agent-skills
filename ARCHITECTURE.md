@@ -170,7 +170,7 @@ Plugins are disabled through the `plugins` array in `opencode.jsonc` by prefixin
 
 ### secrets-scanner.ts
 
-Registers `ctx.tool.hook("execute.before")` and blocks write/edit tool calls whose content-bearing string fields (`content` for write, `newString` for edit) contain likely secrets (AWS, GitHub, OpenAI, Anthropic, Stripe, Google, Slack, private key blocks, hardcoded credential assignments). `filePath` and `oldString` are not scanned, so an edit that removes a secret is not blocked. Throws before execution; placeholder values are ignored.
+Registers `ctx.tool.hook("execute.before")` and blocks write/edit/patch tool calls whose content-bearing fields contain likely secrets: `content` for write, `newString` for edit, and only the added lines (`+`) of `patchText` for patch after stripping an optional heredoc wrapper. Removed lines, context lines, and patch headers are ignored, so removing a secret is not blocked. Detected formats include AWS, GitHub (including fine-grained tokens), OpenAI, Anthropic, Stripe, Google, Slack, private key blocks, credentials embedded in connection URLs, and hardcoded credential assignments. `filePath` and `oldString` are not scanned. Throws before execution; placeholder values and human-readable phrases are ignored, and oversized input fails closed.
 
 ### tool-guardian.ts
 

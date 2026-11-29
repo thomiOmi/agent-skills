@@ -6,6 +6,14 @@ import { findDangerousCommand, ToolGuardianPlugin } from "../plugin/tool-guardia
 const ENCRYPTED_PRIVATE_KEY_HEADER = ["-----BEGIN ", "ENCRYPTED ", "PRIVATE KEY-----"].join("");
 const AWS_ACCESS_KEY = "AKIA" + "IOSFODNN7EXAMPLE";
 const SHORT_PASSWORD_ASSIGNMENT = "password=" + "hunter2";
+const SHORT_SECRET_VALUE = "hunter" + "2";
+const LONG_SECRET_VALUE = "correct-" + "horse-" + "battery";
+const GENERATED_CREDENTIAL_VALUE = "a1b2c3d4" + "e5f6g7h8";
+const OPENAI_CREDENTIAL_VALUE = "a1b2c3d4" + "e5f6g7h8" + "i9j0";
+const URL_PASSWORD_VALUE = "s3cr3t" + "pass";
+const GITHUB_FINE_GRAINED_TOKEN = `github_pat_${"A".repeat(22)}_${"B".repeat(59)}`;
+// eslint-disable-next-line no-template-curly-in-string -- literal placeholder value under test
+const TEMPLATE_PLACEHOLDER_ASSIGNMENT = "password: \"${DB_PASSWORD}\"";
 
 type HookCallback = (event: never) => Promise<void>;
 
@@ -147,6 +155,67 @@ describe("Secrets Scanner", () => {
     }));
     expect(() => guardToolCall("write", { fields })).toThrow(/secrets-scanner/);
   });
+
+  it("blocks every required credential format", () => {
+    const mustBlock = [
+      `password: "${SHORT_SECRET_VALUE}"`,
+      `passwd="${SHORT_SECRET_VALUE}"`,
+      `pwd = "${SHORT_SECRET_VALUE}"`,
+      `"password": "${LONG_SECRET_VALUE}"`,
+      `DB_PASSWORD="${LONG_SECRET_VALUE}"`,
+      `OPENAI_API_KEY="${OPENAI_CREDENTIAL_VALUE}"`,
+      `token: "${GENERATED_CREDENTIAL_VALUE}"`,
+      `secret = "${GENERATED_CREDENTIAL_VALUE}"`,
+      `refresh_token = "${GENERATED_CREDENTIAL_VALUE}"`,
+      `private_key = "${GENERATED_CREDENTIAL_VALUE}"`,
+      `DATABASE_URL=postgres://admin:${URL_PASSWORD_VALUE}@db.internal:5432/app`,
+      GITHUB_FINE_GRAINED_TOKEN,
+    ];
+    for (const sample of mustBlock) {
+      expect(scanForSecrets(sample)).not.toBeNull();
+    }
+  });
+
+  it("never echoes a generic credential value in a finding", () => {
+    const mustBlock = [
+      `password: "${SHORT_SECRET_VALUE}"`,
+      `"password": "${LONG_SECRET_VALUE}"`,
+      `DB_PASSWORD="${LONG_SECRET_VALUE}"`,
+      `DATABASE_URL=postgres://admin:${URL_PASSWORD_VALUE}@db.internal:5432/app`,
+    ];
+    const fragments = [SHORT_SECRET_VALUE, URL_PASSWORD_VALUE, "correct", "horse", "battery"];
+    for (const sample of mustBlock) {
+      const finding = scanForSecrets(sample);
+      expect(finding).not.toBeNull();
+      for (const fragment of fragments) {
+        expect(finding).not.toContain(fragment);
+      }
+    }
+  });
+
+  it("allows the documented non-secret values", () => {
+    const mustAllow = [
+      TEMPLATE_PLACEHOLDER_ASSIGNMENT,
+      `apiKey: "your-api-key-here"`,
+      `authToken: "<token-from-env>"`,
+      `const apiKey = process.env.API_KEY`,
+      `const API_KEY = SOME_LONG_CONSTANT_2;`,
+      `interface Login { password: string; token: string }`,
+      `const token = getToken();`,
+      `max_tokens: 4096`,
+      `tokenizer: "cl100k_base"`,
+      `password: ""`,
+      `password: "Password"`,
+      `"password": "Kata sandi"`,
+      `"password": "Enter your password"`,
+      `private_key_path: "./certs/server.key"`,
+      `DATABASE_URL=postgres://localhost:5432/app`,
+      `DATABASE_URL=postgres://user:<password>@localhost:5432/app`,
+    ];
+    for (const sample of mustAllow) {
+      expect(scanForSecrets(sample)).toBeNull();
+    }
+  });
 });
 
 describe("Secrets Scanner plugin", () => {
@@ -213,6 +282,115 @@ describe("Secrets Scanner plugin", () => {
         },
       } as never),
     ).rejects.toThrow(/secrets-scanner/);
+  });
+
+  it("blocks patch calls that add a secret in Add File and Update File hunks", async () => {
+    const harness = createHarness();
+    await SecretsScannerPlugin.setup(harness.context);
+    const hook = getHook(harness.hooks.tool, "execute.before");
+
+    const addFile = [
+      "*** Begin Patch",
+      "*** Add File: config.ts",
+      `+password: "${SHORT_SECRET_VALUE}"`,
+      "*** End Patch",
+    ].join("\n");
+    await expect(hook({ tool: "patch", input: { patchText: addFile } } as never)).rejects.toThrow(
+      /secrets-scanner/,
+    );
+
+    const updateFile = [
+      "*** Begin Patch",
+      "*** Update File: config.ts",
+      "@@ config",
+      `-password: "${SHORT_SECRET_VALUE}"`,
+      `+token: "${GENERATED_CREDENTIAL_VALUE}"`,
+      "*** End Patch",
+    ].join("\n");
+    await expect(hook({ tool: "patch", input: { patchText: updateFile } } as never)).rejects.toThrow(
+      /secrets-scanner/,
+    );
+
+    const moveFile = [
+      "*** Begin Patch",
+      "*** Update File: old.ts",
+      "*** Move to: new.ts",
+      "@@ config",
+      `+secret = "${GENERATED_CREDENTIAL_VALUE}"`,
+      "*** End Patch",
+    ].join("\n");
+    await expect(hook({ tool: "patch", input: { patchText: moveFile } } as never)).rejects.toThrow(
+      /secrets-scanner/,
+    );
+  });
+
+  it("blocks secrets in later files, CRLF patches, and heredoc-wrapped patches", async () => {
+    const harness = createHarness();
+    await SecretsScannerPlugin.setup(harness.context);
+    const hook = getHook(harness.hooks.tool, "execute.before");
+
+    const multipleFiles = [
+      "*** Begin Patch",
+      "*** Add File: first.ts",
+      "+const greeting = 'hello';",
+      "*** Add File: second.ts",
+      `+DB_PASSWORD="${LONG_SECRET_VALUE}"`,
+      "*** End Patch",
+    ].join("\n");
+    await expect(hook({ tool: "patch", input: { patchText: multipleFiles } } as never)).rejects.toThrow(
+      /secrets-scanner/,
+    );
+
+    const crlf = [
+      "*** Begin Patch",
+      "*** Add File: config.ts",
+      `+password: "${SHORT_SECRET_VALUE}"`,
+      "*** End Patch",
+    ].join("\r\n");
+    await expect(hook({ tool: "patch", input: { patchText: crlf } } as never)).rejects.toThrow(/secrets-scanner/);
+
+    const heredoc = [
+      "cat <<'PATCH'",
+      "*** Begin Patch",
+      "*** Add File: config.ts",
+      `+password: "${SHORT_SECRET_VALUE}"`,
+      "*** End Patch",
+      "PATCH",
+    ].join("\n");
+    await expect(hook({ tool: "patch", input: { patchText: heredoc } } as never)).rejects.toThrow(/secrets-scanner/);
+  });
+
+  it("allows patches that only remove a secret or add safe lines", async () => {
+    const harness = createHarness();
+    await SecretsScannerPlugin.setup(harness.context);
+    const hook = getHook(harness.hooks.tool, "execute.before");
+
+    const removal = [
+      "*** Begin Patch",
+      "*** Update File: config.ts",
+      "@@ config",
+      `-password: "${SHORT_SECRET_VALUE}"`,
+      "*** End Patch",
+    ].join("\n");
+    await expect(hook({ tool: "patch", input: { patchText: removal } } as never)).resolves.toBeUndefined();
+
+    const safe = [
+      "*** Begin Patch",
+      "*** Add File: config.ts",
+      "+const token = process.env.TOKEN;",
+      "*** End Patch",
+    ].join("\n");
+    await expect(hook({ tool: "patch", input: { patchText: safe } } as never)).resolves.toBeUndefined();
+  });
+
+  it("fails closed on oversized patch text", async () => {
+    const harness = createHarness();
+    await SecretsScannerPlugin.setup(harness.context);
+    const hook = getHook(harness.hooks.tool, "execute.before");
+
+    await expect(hook({ tool: "patch", input: { patchText: "x".repeat(250_000) } } as never)).rejects.toThrow(
+      /Unscanned content/,
+    );
   });
 });
 
