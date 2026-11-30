@@ -255,6 +255,29 @@ describe("Secrets Scanner", () => {
     );
   });
 
+  it("keeps blocking forms main detected with prefixes, quoting, and nesting", () => {
+    const bcryptValue = "$2b$10$" + "abcdefghijklmnopqrstuv";
+    const mustBlock = [
+      `db-password: "${"correct horse" + " battery staple"}"`,
+      `x-api-key: "${"abcd efgh" + " ijkl mnop"}"`,
+      `my-client_secret: "${"blue river" + " stone lamp"}"`,
+      `db-password: "${"/very/long/" + "secret/value"}"`,
+      `'password: "${"correct horse" + " battery staple"}"'`,
+      `secret: "password = 'abcdefgh12345678'"`,
+      `token: "x api_key='abcdefghijklmnop'"`,
+      `DB_PASSWORD="${bcryptValue}"`,
+      `DATABASE_URL=postgres://app:${bcryptValue}@db:5432/app`,
+    ];
+    for (const sample of mustBlock) {
+      expect(scanForSecrets(sample)).not.toBeNull();
+    }
+  });
+
+  it("allows short values under the second pass", () => {
+    expect(scanForSecrets(`password: "v2"`)).toBeNull();
+    expect(scanForSecrets(`api_key: "1"`)).toBeNull();
+  });
+
   it("does not backtrack on long repetitive input", () => {
     const started = performance.now();
     expect(scanForSecrets("a.".repeat(100_000))).toBeNull();
