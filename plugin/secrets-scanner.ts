@@ -4,11 +4,13 @@ import { Plugin } from "@opencode/plugin";
  * Secrets Scanner - blocks tool calls that would write hardcoded secrets.
  *
  * Scans only content-bearing fields (content for write, newString for edit,
- * and added lines of patchText for patch) against known secret formats (AWS,
- * GitHub, OpenAI, Anthropic, Stripe, Google, Slack, private key blocks,
- * connection URLs with credentials, and generic credential assignments) and
- * throws before the tool executes when a likely secret is found. Placeholder
- * values such as "your-api-key-here" are ignored to avoid false positives.
+ * and each run of consecutive added lines of patchText for patch) against
+ * known secret formats (AWS, GitHub, OpenAI, Anthropic, Stripe, Google, Slack,
+ * private key blocks, connection URLs with credentials, and generic credential
+ * assignments) and throws before the tool executes when a likely secret is
+ * found. Placeholder values and variable references are ignored to avoid false
+ * positives. Forms already detected on main keep their original behavior;
+ * relaxations apply only to names and syntax main never handled.
  *
  * Large content is scanned at both ends; content too large to scan fully
  * fails closed. Findings for generic assignments never echo a secret value.
@@ -65,8 +67,8 @@ const CREDENTIAL_FIELDS = [
 ].join("|");
 
 // An optional prefix covers names such as DB_PASSWORD and OPENAI_API_KEY;
-// the trailing lookahead keeps private_key_path and tokenizer out of scope.
-// Quoted keys are supported so JSON follows the same rule as JS objects.
+// the required ':' or '=' separator keeps private_key_path and tokenizer out
+// of scope. Quoted keys are supported so JSON follows the JS object rule.
 const CREDENTIAL_ASSIGNMENT = new RegExp(
   `(?<!\\w)["']?(?:\\w+[_-])?(${CREDENTIAL_FIELDS})["']?\\s*[:=]\\s*`
   + `(?:\`([^\`\\n]+)\`|"([^"\\n]+)"|'([^'\\n]+)'|([\\w+/=-]{4,})(?=[\\s,;)}\\]]|$))`,
@@ -74,7 +76,9 @@ const CREDENTIAL_ASSIGNMENT = new RegExp(
 );
 
 // A credential embedded in a connection URL, e.g. postgres://user:<password>@host.
-const URL_CREDENTIAL = /\b([a-z][a-z0-9+.-]*):\/\/[^/@\s:]+:([^@\s/]+)@/gi;
+// Bounded quantifiers keep the scan linear on long repetitive input. The
+// username may be empty, as in redis://:<password>@cache.
+const URL_CREDENTIAL = /\b([a-z][a-z0-9+.-]{0,20}):\/\/([^/@\s:]{0,64}):([^@\s/]{1,128})@/gi;
 
 const PLACEHOLDER_VALUE
   = /^(?:\$\{|<|%[A-Z_]+%|your|example|sample|placeholder|changeme|dummy|xxx|\*+|test[-_]?key|insert|replace)/i;
@@ -82,7 +86,24 @@ const TEMPLATE_EXPRESSION = /^\$\{/;
 // Unquoted SCREAMING_SNAKE_CASE values reference code constants rather than
 // carrying a literal secret; flagging them creates false positives.
 const CODE_CONSTANT = /^[A-Z][A-Z0-9_]*$/;
+// Forms main already detected must keep their original behavior; relaxations
+// apply only to names and syntax main never handled.
+const LEGACY_CREDENTIAL_FIELDS
+  = /^(?:api[_-]?key|api[_-]?secret|secret[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|password)$/i;
+const GENERIC_CREDENTIAL_FIELDS = /^(?:token|secret)$/i;
+const VARIABLE_REFERENCE = /^(?:\$|\{)/;
+const FILE_PATH_VALUE = /^(?:\.{0,2}[/\\]|[a-z]:[/\\])/i;
+const MIN_NEW_VALUE_LENGTH = 6;
 const MIN_OPAQUE_VALUE_LENGTH = 12;
+
+/** True when the match uses a key and syntax the scanner on main already handled. */
+function isLegacyAssignment(match: string): boolean {
+  if (/^["']/.test(match)) {
+    return false;
+  }
+  const key = match.split(/[:=]/)[0]?.trim() ?? "";
+  return LEGACY_CREDENTIAL_FIELDS.test(key);
+}
 
 const MAX_SCAN_CHARS = 100_000;
 // Longest fixed-width secret token plus assignment context. The two windows
@@ -107,21 +128,40 @@ function mask(value: string, revealPrefix: boolean, prefix?: string): string {
 }
 
 /**
- * Quoted and backtick values are credentials when they contain a digit or
- * are long and opaque. Words, phrases, placeholders, and template expressions
- * are documentation or code rather than secrets.
+ * Values in forms main already detected keep the original rule: a digit or a
+ * long opaque value is a credential, even if it contains whitespace. Forms
+ * newly covered here ignore short values, whitespace, file paths, variable
+ * references, and identifier-like values under the generic token/secret names.
  */
-function isCredentialValue(value: string): boolean {
+function isCredentialValue(value: string, legacy: boolean, field: string): boolean {
   if (value === "" || PLACEHOLDER_VALUE.test(value) || TEMPLATE_EXPRESSION.test(value)) {
     return false;
+  }
+  if (!legacy) {
+    if (VARIABLE_REFERENCE.test(value) || FILE_PATH_VALUE.test(value)) {
+      return false;
+    }
+    if (value.length < MIN_NEW_VALUE_LENGTH || /\s/.test(value)) {
+      return false;
+    }
+    if (GENERIC_CREDENTIAL_FIELDS.test(field) && !/\d/.test(value)) {
+      return false;
+    }
   }
   if (/\d/.test(value)) {
     return true;
   }
-  if (/\s/.test(value)) {
-    return false;
-  }
   return value.length >= MIN_OPAQUE_VALUE_LENGTH;
+}
+
+/** URL credentials that are references, placeholders, or the username are not secrets. */
+function isAllowedUrlCredential(username: string, credential: string): boolean {
+  return credential === ""
+    || PLACEHOLDER_VALUE.test(credential)
+    || TEMPLATE_EXPRESSION.test(credential)
+    || VARIABLE_REFERENCE.test(credential)
+    || /^password$/i.test(credential)
+    || (username !== "" && credential === username);
 }
 
 /** Scans one bounded chunk and returns a finding or null. */
@@ -136,8 +176,9 @@ function scanChunk(text: string): string | null {
   URL_CREDENTIAL.lastIndex = 0;
   let url: RegExpExecArray | null = URL_CREDENTIAL.exec(text);
   while (url !== null) {
-    const credential = url[2] ?? "";
-    if (credential !== "" && !PLACEHOLDER_VALUE.test(credential) && !TEMPLATE_EXPRESSION.test(credential)) {
+    const username = url[2] ?? "";
+    const credential = url[3] ?? "";
+    if (!isAllowedUrlCredential(username, credential)) {
       return `Hardcoded credential in connection URL: ${url[1]} = ****`;
     }
     url = URL_CREDENTIAL.exec(text);
@@ -146,6 +187,7 @@ function scanChunk(text: string): string | null {
   let assignment: RegExpExecArray | null = CREDENTIAL_ASSIGNMENT.exec(text);
   while (assignment !== null) {
     const value = assignment[2] ?? assignment[3] ?? assignment[4] ?? assignment[5] ?? "";
+    const field = assignment[1] ?? "";
     const isUnquoted = assignment[5] !== undefined;
     // Bare values are only flagged when they look like generated credentials;
     // plain identifiers and property chains stay allowed.
@@ -153,8 +195,8 @@ function scanChunk(text: string): string | null {
       assignment = CREDENTIAL_ASSIGNMENT.exec(text);
       continue;
     }
-    if (isCredentialValue(value)) {
-      return `Hardcoded credential assignment: ${assignment[1]} = ${mask(value, false)}`;
+    if (isCredentialValue(value, isLegacyAssignment(assignment[0]), field)) {
+      return `Hardcoded credential assignment: ${field} = ${mask(value, false)}`;
     }
     assignment = CREDENTIAL_ASSIGNMENT.exec(text);
   }
@@ -182,28 +224,38 @@ export function scanForSecrets(text: string): string | null {
 }
 
 /**
- * Extracts added lines from a patch, mirroring the host parser: an optional
- * `cat <<'EOF'` wrapper is stripped and trailing carriage returns are removed.
- * Removed lines, context lines, and headers never reach the scanner.
+ * Groups each run of consecutive added lines into one block so a credential
+ * split across `+` lines is still seen. Headers, context lines, removed lines,
+ * file boundaries, and heredoc wrappers end the run and are never scanned.
+ * Trailing carriage returns are removed before a line is added to a block.
  */
-function patchAddedLines(patchText: string): string[] {
-  const trimmed = patchText.trim();
-  const unwrapped = trimmed.match(/^(?:cat[ \t\r]+)?<<(['"]?)(\w+)\1[ \t\r]*\n([\s\S]*?)\n\2[ \t\r]*$/)?.[3]
-    ?? trimmed;
-  return unwrapped
-    .split("\n")
-    .map(line => (line.endsWith("\r") ? line.slice(0, -1) : line))
-    .filter(line => line.startsWith("+"))
-    .map(line => line.slice(1));
+function patchAddedBlocks(patchText: string): string[] {
+  const blocks: string[] = [];
+  let current: string[] = [];
+  for (const line of patchText.split("\n")) {
+    const normalized = line.endsWith("\r") ? line.slice(0, -1) : line;
+    if (normalized.startsWith("+")) {
+      current.push(normalized.slice(1));
+      continue;
+    }
+    if (current.length > 0) {
+      blocks.push(current.join("\n"));
+      current = [];
+    }
+  }
+  if (current.length > 0) {
+    blocks.push(current.join("\n"));
+  }
+  return blocks;
 }
 
-/** Scans the added lines of a patch and fails closed on oversized input. */
+/** Scans runs of added patch lines and fails closed on oversized input. */
 function scanPatchForSecrets(patchText: string): string | null {
   if (patchText.length > MAX_SCAN_CHARS * 2) {
     return "Unscanned content exceeds the safe scan limit";
   }
-  for (const line of patchAddedLines(patchText)) {
-    const finding = scanForSecrets(line);
+  for (const block of patchAddedBlocks(patchText)) {
+    const finding = scanForSecrets(block);
     if (finding !== null) {
       return finding;
     }

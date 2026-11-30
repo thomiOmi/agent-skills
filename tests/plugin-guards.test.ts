@@ -216,6 +216,51 @@ describe("Secrets Scanner", () => {
       expect(scanForSecrets(sample)).toBeNull();
     }
   });
+
+  it("keeps blocking long passphrases that main detected", () => {
+    const mustBlock = [
+      `password: "${"correct" + " horse battery staple"}"`,
+      `password = "${"My" + " Secret Passphrase"}"`,
+      `client_secret: "${"blue river" + " stone lamp"}"`,
+    ];
+    for (const sample of mustBlock) {
+      expect(scanForSecrets(sample)).toMatch(/Hardcoded credential assignment/);
+    }
+  });
+
+  it("allows newly covered generic names, paths, and variable URLs", () => {
+    const mustAllow = [
+      `pwd = "/home/runner/work/app2"`,
+      `secret: "s3"`,
+      `token: "utf8"`,
+      `token: "refresh_token"`,
+      `token: "authentication"`,
+      `secret: "my-secret-name"`,
+      `max_token: 4096`,
+      `eos_token: 50256`,
+      `"password": "Min 8 characters"`,
+      `DATABASE_URL=postgres://postgres:postgres@localhost:5432/app`,
+      `DATABASE_URL=postgres://user:password@localhost:5432/app`,
+      `DATABASE_URL=postgres://app:$DB_PASSWORD@db:5432/app`,
+      `url = f"postgres://{user}:{password}@{host}/db"`,
+    ];
+    for (const sample of mustAllow) {
+      expect(scanForSecrets(sample)).toBeNull();
+    }
+  });
+
+  it("blocks a URL credential with an empty username", () => {
+    expect(scanForSecrets(`REDIS_URL=redis://:${URL_PASSWORD_VALUE}@cache:6379`)).toMatch(
+      /Hardcoded credential in connection URL/,
+    );
+  });
+
+  it("does not backtrack on long repetitive input", () => {
+    const started = performance.now();
+    expect(scanForSecrets("a.".repeat(100_000))).toBeNull();
+    expect(scanForSecrets("a-".repeat(100_000))).toBeNull();
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
 });
 
 describe("Secrets Scanner plugin", () => {
@@ -358,6 +403,45 @@ describe("Secrets Scanner plugin", () => {
       "PATCH",
     ].join("\n");
     await expect(hook({ tool: "patch", input: { patchText: heredoc } } as never)).rejects.toThrow(/secrets-scanner/);
+  });
+
+  it("blocks credentials split across consecutive added lines", async () => {
+    const harness = createHarness();
+    await SecretsScannerPlugin.setup(harness.context);
+    const hook = getHook(harness.hooks.tool, "execute.before");
+
+    const splitPassword = [
+      "*** Begin Patch",
+      "*** Update File: config.ts",
+      "@@ config",
+      "+const password =",
+      `+  "${SHORT_SECRET_VALUE}";`,
+      "*** End Patch",
+    ].join("\n");
+    await expect(hook({ tool: "patch", input: { patchText: splitPassword } } as never)).rejects.toThrow(
+      /secrets-scanner/,
+    );
+
+    const splitApiKey = [
+      "*** Begin Patch",
+      "*** Add File: config.ts",
+      `+"api_key":`,
+      `+  "${GENERATED_CREDENTIAL_VALUE}"`,
+      "*** End Patch",
+    ].join("\n");
+    await expect(hook({ tool: "patch", input: { patchText: splitApiKey } } as never)).rejects.toThrow(
+      /secrets-scanner/,
+    );
+
+    const separated = [
+      "*** Begin Patch",
+      "*** Add File: first.ts",
+      "+const password =",
+      "*** Add File: second.ts",
+      `+  "${SHORT_SECRET_VALUE}";`,
+      "*** End Patch",
+    ].join("\n");
+    await expect(hook({ tool: "patch", input: { patchText: separated } } as never)).resolves.toBeUndefined();
   });
 
   it("allows patches that only remove a secret or add safe lines", async () => {
