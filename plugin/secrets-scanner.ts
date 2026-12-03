@@ -6,9 +6,10 @@ import { Plugin } from "@opencode/plugin";
  * Credential detection uses two independent passes. Pass 1 is the assignment
  * regex, field list, and decision logic from main, unchanged, so every input
  * main blocked stays blocked. Pass 2 runs only when pass 1 found nothing and
- * adds names and syntax main never covered, with its own relaxations. Known
- * secret formats, connection URLs with credentials, and the scan-size limit
- * are applied as well. Placeholder values and variable references are ignored.
+ * adds names and syntax main never covered. The same relaxations apply to
+ * every pass 2 value: whitespace, path-like, and variable-like values are
+ * skipped, so those shapes can be missed. Known secret formats, connection
+ * URLs with credentials, and the scan-size limit are applied as well.
  *
  * Large content is scanned at both ends; content too large to scan fully
  * fails closed. Findings for generic assignments never echo a secret value.
@@ -63,9 +64,10 @@ const CREDENTIAL_ASSIGNMENT = new RegExp(
 // Pass 2: additional names and syntax (prefixes, quoted keys, short quoted
 // values). It has its own regex and relaxations and can only add findings.
 const ADDITIONAL_CREDENTIAL_FIELDS = "passwd|pwd|token|secret|refresh[_-]?token|private[_-]?key";
-const NEW_ONLY_FIELDS = new RegExp(`^(?:${ADDITIONAL_CREDENTIAL_FIELDS})$`, "i");
+// The prefix is lazy and bounded so the longest field name wins (client_secret
+// is captured whole, not as "secret") without unbounded backtracking.
 const NEW_CREDENTIAL_ASSIGNMENT = new RegExp(
-  `(?<!\\w)["']?(?:\\w+[_-])?(${CREDENTIAL_FIELDS}|${ADDITIONAL_CREDENTIAL_FIELDS})["']?\\s*[:=]\\s*`
+  `(?<!\\w)["']?(?:\\w{1,32}?[_-])??(${CREDENTIAL_FIELDS}|${ADDITIONAL_CREDENTIAL_FIELDS})["']?\\s*[:=]\\s*`
   + `(?:\`([^\`\\n]+)\`|"([^"\\n]+)"|'([^'\\n]+)'|([\\w+/=-]{4,})(?=[\\s,;)}\\]]|$))`,
   "gi",
 );
@@ -81,8 +83,9 @@ const TEMPLATE_EXPRESSION = /^\$\{/;
 // Unquoted SCREAMING_SNAKE_CASE values reference code constants rather than
 // carrying a literal secret; flagging them creates false positives.
 const CODE_CONSTANT = /^[A-Z][A-Z0-9_]*$/;
-// A variable reference must be the whole value: $NAME, ${...}, or {name}.
-const VARIABLE_REFERENCE = /^(?:\$[a-z_]\w*|\$\{[^}]+\}|\{[^}]+\})$/i;
+// A variable reference must be the whole value: $NAME, $env:NAME, ${...},
+// {name}, or {{name}}.
+const VARIABLE_REFERENCE = /^(?:\$[a-z_]\w*|\$env:[a-z_]\w*|\$\{[^}]+\}|\{\{[^}]+\}\}|\{[^}]+\})$/i;
 const FILE_PATH_VALUE = /^(?:\.{0,2}[/\\]|[a-z]:[/\\])/i;
 const MIN_NEW_VALUE_LENGTH = 6;
 const MIN_OPAQUE_VALUE_LENGTH = 12;
@@ -107,12 +110,6 @@ const CONTENT_FIELDS: Record<string, readonly string[]> = {
  */
 function mask(value: string, revealPrefix: boolean, prefix?: string): string {
   return revealPrefix ? `${prefix ?? value.slice(0, 4)}****` : "****";
-}
-
-/** True only when the whole key is wrapped in a matching pair of quotes. */
-function isProperlyQuotedKey(match: string): boolean {
-  const key = match.split(/[:=]/)[0]?.trim() ?? "";
-  return /^(["']).*\1$/.test(key);
 }
 
 /** URL credentials that are references, placeholders, or the username are not secrets. */
@@ -147,18 +144,20 @@ function scanLegacyAssignments(text: string): string | null {
 }
 
 /**
- * Pass 2 values: names main never covered and properly quoted keys get the
- * relaxations (minimum length, whitespace, paths, variable references, and a
- * digit requirement for token/secret). Every other form uses main's rule.
+ * Pass 2 applies the same relaxations to every value: a minimum length and
+ * exemptions for whitespace, path-like and variable-like values, plus all-
+ * digits values under fields ending in "token". Digit-bearing identifiers
+ * under token or secret are still flagged, and the exemptions can miss real
+ * secrets in those shapes.
  */
-function isNewCredentialValue(value: string, field: string, relaxed: boolean): boolean {
+function isNewCredentialValue(value: string, field: string): boolean {
   if (value.length < MIN_NEW_VALUE_LENGTH) {
     return false;
   }
-  if (!relaxed) {
-    return /\d/.test(value) || value.length >= MIN_OPAQUE_VALUE_LENGTH;
-  }
   if (VARIABLE_REFERENCE.test(value) || FILE_PATH_VALUE.test(value) || /\s/.test(value)) {
+    return false;
+  }
+  if (field.toLowerCase().endsWith("token") && /^\d+$/.test(value)) {
     return false;
   }
   if (/^(?:token|secret)$/i.test(field) && !/\d/.test(value)) {
@@ -183,8 +182,7 @@ function scanNewAssignments(text: string): string | null {
       assignment = NEW_CREDENTIAL_ASSIGNMENT.exec(text);
       continue;
     }
-    const relaxed = NEW_ONLY_FIELDS.test(field) || isProperlyQuotedKey(assignment[0]);
-    if (isNewCredentialValue(value, field, relaxed)) {
+    if (isNewCredentialValue(value, field)) {
       return `Hardcoded credential assignment: ${field} = ${mask(value, false)}`;
     }
     assignment = NEW_CREDENTIAL_ASSIGNMENT.exec(text);

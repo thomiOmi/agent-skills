@@ -278,6 +278,50 @@ describe("Secrets Scanner", () => {
     expect(scanForSecrets(`api_key: "1"`)).toBeNull();
   });
 
+  it("allows variable-like, path-like, and whitespace values in pass two", () => {
+    const mustAllow = [
+      `OPENAI_API_KEY="${"$OPENAI_API_KEY"}"`,
+      `DB_PASSWORD="${"$POSTGRES_PASSWORD"}"`,
+      `DB_PASSWORD="${"$env:DB_PASSWORD"}"`,
+      `DB_PASSWORD="${"$(cat /run/secrets/db)"}"`,
+      `DB_PASSWORD="${"/run/secrets/db_password"}"`,
+      `MY_PASSWORD: "Enter your password"`,
+      `confirm_password: "Confirm password"`,
+      `db_password: "{{ vault_db_password }}"`,
+      `"client_secret": "{{CLIENT_SECRET}}"`,
+      `max_token = 128000`,
+      `eos_token: 128009`,
+    ];
+    for (const sample of mustAllow) {
+      expect(scanForSecrets(sample)).toBeNull();
+    }
+  });
+
+  it("blocks compound fields and names the full field", () => {
+    const value = "AbCdEfGh" + "IjKlMnOpQrSt";
+    const cases: Array<[string, string]> = [
+      [`"client_secret": "${value}"`, "client_secret"],
+      [`"access_token": "${value}"`, "access_token"],
+      [`"auth_token": "${value}"`, "auth_token"],
+      [`"refresh_token": "${value}"`, "refresh_token"],
+      [`MY_CLIENT_SECRET= "${value}"`, "client_secret"],
+      [`GH_ACCESS_TOKEN: "${value}"`, "access_token"],
+    ];
+    for (const [sample, field] of cases) {
+      const finding = scanForSecrets(sample);
+      expect(finding).toMatch(/Hardcoded credential assignment/);
+      expect(finding?.toLowerCase()).toContain(field);
+    }
+  });
+
+  it("still blocks concrete DB_PASSWORD values", () => {
+    expect(scanForSecrets(`DB_PASSWORD="hunter2x"`)).toMatch(/Hardcoded credential assignment/);
+    expect(scanForSecrets(`DB_PASSWORD="${"$2b$10$abcdefghijklmnopqrstuv"}"`)).toMatch(
+      /Hardcoded credential assignment/,
+    );
+    expect(scanForSecrets(`DB_PASSWORD=abcd1234efgh`)).toMatch(/Hardcoded credential assignment/);
+  });
+
   it("does not backtrack on long repetitive input", () => {
     const started = performance.now();
     expect(scanForSecrets("a.".repeat(100_000))).toBeNull();
