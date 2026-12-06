@@ -3,17 +3,19 @@ import { Plugin } from "@opencode/plugin";
 /**
  * Secrets Scanner - blocks tool calls that would write hardcoded secrets.
  *
- * Scans only content-bearing fields (content for write, newString for edit)
- * against known secret formats (AWS, GitHub, OpenAI, Anthropic, Stripe,
- * Google, Slack, private key blocks, generic credential assignments) and
- * throws before the tool executes when a likely secret is found. Placeholder
- * values such as "your-api-key-here" are ignored to avoid false positives.
+ * Credential detection uses two independent passes. Pass 1 is the assignment
+ * regex, field list, and decision logic from main, unchanged, so every input
+ * main blocked stays blocked. Pass 2 runs only when pass 1 found nothing and
+ * adds names and syntax main never covered. The same relaxations apply to
+ * every pass 2 value: whitespace, path-like, and variable-like values are
+ * skipped, so those shapes can be missed. Known secret formats, connection
+ * URLs with credentials, and the scan-size limit are applied as well.
  *
  * Large content is scanned at both ends; content too large to scan fully
- * fails closed. Findings for generic assignments never echo a secret prefix.
+ * fails closed. Findings for generic assignments never echo a secret value.
  *
- * Scope: only file-writing tools (write, edit). Reading .env files and
- * running bash commands are out of scope for this guard.
+ * Scope: only file-writing tools (write, edit, patch). Reading .env files and
+ * running shell commands are out of scope for this guard.
  *
  * Disable this plugin via OpenCode config: add `-agent-skills.secrets-scanner`
  * to the `plugins` array in opencode.jsonc.
@@ -22,6 +24,7 @@ import { Plugin } from "@opencode/plugin";
 interface SecretPattern {
   name: string;
   pattern: RegExp;
+  reveal?: string;
 }
 
 const SECRET_PATTERNS: SecretPattern[] = [
@@ -31,6 +34,11 @@ const SECRET_PATTERNS: SecretPattern[] = [
     pattern: /\baws.{0,30}?secret.{0,30}?[A-Z0-9/+=]{32,}/i,
   },
   { name: "GitHub token", pattern: /\bgh[pousr]_[A-Za-z0-9]{36,}\b/ },
+  {
+    name: "GitHub fine-grained token",
+    pattern: /\bgithub_pat_[A-Za-z0-9]{22}_[A-Za-z0-9]{59,}\b/,
+    reveal: "github_pat_",
+  },
   { name: "OpenAI or Anthropic API key", pattern: /\bsk-[\w-]{20,}\b/ },
   { name: "Stripe API key", pattern: /\bsk_(live|test)_[A-Za-z0-9]{16,}\b/ },
   { name: "Google API key", pattern: /\bAIza[\w-]{35,}/ },
@@ -41,6 +49,8 @@ const SECRET_PATTERNS: SecretPattern[] = [
   },
 ];
 
+// Pass 1: copied verbatim from main. Do not change the field list, regex, or
+// decision logic below; regressions are fixed by keeping this pass intact.
 const CREDENTIAL_FIELDS
   = "api[_-]?key|api[_-]?secret|secret[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|password";
 
@@ -51,12 +61,34 @@ const CREDENTIAL_ASSIGNMENT = new RegExp(
   "gi",
 );
 
+// Pass 2: additional names and syntax (prefixes, quoted keys, short quoted
+// values). It has its own regex and relaxations and can only add findings.
+const ADDITIONAL_CREDENTIAL_FIELDS = "passwd|pwd|token|secret|refresh[_-]?token|private[_-]?key";
+// The prefix is lazy and bounded so the longest field name wins (client_secret
+// is captured whole, not as "secret") without unbounded backtracking.
+const NEW_CREDENTIAL_ASSIGNMENT = new RegExp(
+  `(?<!\\w)["']?(?:\\w{1,32}?[_-])??(${CREDENTIAL_FIELDS}|${ADDITIONAL_CREDENTIAL_FIELDS})["']?\\s*[:=]\\s*`
+  + `(?:\`([^\`\\n]+)\`|"([^"\\n]+)"|'([^'\\n]+)'|([\\w+/=-]{4,})(?=[\\s,;)}\\]]|$))`,
+  "gi",
+);
+
+// A credential embedded in a connection URL, e.g. postgres://user:<password>@host.
+// Bounded quantifiers keep the scan linear on long repetitive input. The
+// username may be empty, as in redis://:<password>@cache.
+const URL_CREDENTIAL = /\b([a-z][a-z0-9+.-]{0,20}):\/\/([^/@\s:]{0,64}):([^@\s/]{1,128})@/gi;
+
 const PLACEHOLDER_VALUE
   = /^(?:\$\{|<|%[A-Z_]+%|your|example|sample|placeholder|changeme|dummy|xxx|\*+|test[-_]?key|insert|replace)/i;
 const TEMPLATE_EXPRESSION = /^\$\{/;
 // Unquoted SCREAMING_SNAKE_CASE values reference code constants rather than
 // carrying a literal secret; flagging them creates false positives.
 const CODE_CONSTANT = /^[A-Z][A-Z0-9_]*$/;
+// A variable reference must be the whole value: $NAME, $env:NAME, ${...},
+// {name}, or {{name}}.
+const VARIABLE_REFERENCE = /^(?:\$[a-z_]\w*|\$env:[a-z_]\w*|\$\{[^}]+\}|\{\{[^}]+\}\}|\{[^}]+\})$/i;
+const FILE_PATH_VALUE = /^(?:\.{0,2}[/\\]|[a-z]:[/\\])/i;
+const MIN_NEW_VALUE_LENGTH = 6;
+const MIN_OPAQUE_VALUE_LENGTH = 12;
 
 const MAX_SCAN_CHARS = 100_000;
 // Longest fixed-width secret token plus assignment context. The two windows
@@ -69,25 +101,29 @@ const MAX_CONTENT_STRINGS = 4096;
 const CONTENT_FIELDS: Record<string, readonly string[]> = {
   write: ["content"],
   edit: ["newString"],
+  patch: ["patchText"],
 };
 
 /**
  * Redacts a finding. A prefix is exposed only for public token formats whose
  * leading characters identify the provider rather than the secret itself.
  */
-function mask(value: string, revealPrefix: boolean): string {
-  return revealPrefix ? `${value.slice(0, 4)}****` : "****";
+function mask(value: string, revealPrefix: boolean, prefix?: string): string {
+  return revealPrefix ? `${prefix ?? value.slice(0, 4)}****` : "****";
 }
 
-/** Scans one bounded chunk and returns a finding or null. */
-function scanChunk(text: string): string | null {
-  for (const { name, pattern } of SECRET_PATTERNS) {
-    pattern.lastIndex = 0;
-    const match = pattern.exec(text);
-    if (match !== null) {
-      return `${name} (${mask(match[0], true)})`;
-    }
-  }
+/** URL credentials that are references, placeholders, or the username are not secrets. */
+function isAllowedUrlCredential(username: string, credential: string): boolean {
+  return credential === ""
+    || PLACEHOLDER_VALUE.test(credential)
+    || TEMPLATE_EXPRESSION.test(credential)
+    || VARIABLE_REFERENCE.test(credential)
+    || /^password$/i.test(credential)
+    || (username !== "" && credential === username);
+}
+
+/** Pass 1: the credential scan from main, reproduced without changes. */
+function scanLegacyAssignments(text: string): string | null {
   CREDENTIAL_ASSIGNMENT.lastIndex = 0;
   let assignment: RegExpExecArray | null = CREDENTIAL_ASSIGNMENT.exec(text);
   while (assignment !== null) {
@@ -108,6 +144,88 @@ function scanChunk(text: string): string | null {
 }
 
 /**
+ * Pass 2 applies the same relaxations to every value: a minimum length and
+ * exemptions for whitespace, path-like and variable-like values, plus all-
+ * digits values under fields ending in "token". Digit-bearing identifiers
+ * under token or secret are still flagged, and the exemptions can miss real
+ * secrets in those shapes.
+ */
+function isNewCredentialValue(value: string, field: string): boolean {
+  if (value.length < MIN_NEW_VALUE_LENGTH) {
+    return false;
+  }
+  if (VARIABLE_REFERENCE.test(value) || FILE_PATH_VALUE.test(value) || /\s/.test(value)) {
+    return false;
+  }
+  if (field.toLowerCase().endsWith("token") && /^\d+$/.test(value)) {
+    return false;
+  }
+  if (/^(?:token|secret)$/i.test(field) && !/\d/.test(value)) {
+    return false;
+  }
+  return /\d/.test(value) || value.length >= MIN_OPAQUE_VALUE_LENGTH;
+}
+
+/** Pass 2: additional names and syntax; runs only when pass 1 found nothing. */
+function scanNewAssignments(text: string): string | null {
+  NEW_CREDENTIAL_ASSIGNMENT.lastIndex = 0;
+  let assignment: RegExpExecArray | null = NEW_CREDENTIAL_ASSIGNMENT.exec(text);
+  while (assignment !== null) {
+    const value = assignment[2] ?? assignment[3] ?? assignment[4] ?? assignment[5] ?? "";
+    const field = assignment[1] ?? "";
+    const isUnquoted = assignment[5] !== undefined;
+    if (isUnquoted && (!/\d/.test(value) || CODE_CONSTANT.test(value))) {
+      assignment = NEW_CREDENTIAL_ASSIGNMENT.exec(text);
+      continue;
+    }
+    if (value === "" || PLACEHOLDER_VALUE.test(value) || TEMPLATE_EXPRESSION.test(value)) {
+      assignment = NEW_CREDENTIAL_ASSIGNMENT.exec(text);
+      continue;
+    }
+    if (isNewCredentialValue(value, field)) {
+      return `Hardcoded credential assignment: ${field} = ${mask(value, false)}`;
+    }
+    assignment = NEW_CREDENTIAL_ASSIGNMENT.exec(text);
+  }
+  return null;
+}
+
+/** Scans connection URLs for embedded credentials. */
+function scanConnectionUrls(text: string): string | null {
+  URL_CREDENTIAL.lastIndex = 0;
+  let url: RegExpExecArray | null = URL_CREDENTIAL.exec(text);
+  while (url !== null) {
+    const username = url[2] ?? "";
+    const credential = url[3] ?? "";
+    if (!isAllowedUrlCredential(username, credential)) {
+      return `Hardcoded credential in connection URL: ${url[1]} = ****`;
+    }
+    url = URL_CREDENTIAL.exec(text);
+  }
+  return null;
+}
+
+/** Scans one bounded chunk and returns a finding or null. */
+function scanChunk(text: string): string | null {
+  for (const { name, pattern, reveal } of SECRET_PATTERNS) {
+    pattern.lastIndex = 0;
+    const match = pattern.exec(text);
+    if (match !== null) {
+      return `${name} (${mask(match[0], true, reveal)})`;
+    }
+  }
+  const legacyFinding = scanLegacyAssignments(text);
+  if (legacyFinding !== null) {
+    return legacyFinding;
+  }
+  const urlFinding = scanConnectionUrls(text);
+  if (urlFinding !== null) {
+    return urlFinding;
+  }
+  return scanNewAssignments(text);
+}
+
+/**
  * Scans text for likely secrets. Two overlapping windows cover the ends of
  * large content; anything beyond them fails closed with an explicit finding.
  */
@@ -120,6 +238,46 @@ export function scanForSecrets(text: string): string | null {
   const chunks = text.length > MAX_SCAN_CHARS ? [firstWindow, secondWindow] : [text];
   for (const chunk of chunks) {
     const finding = scanChunk(chunk);
+    if (finding !== null) {
+      return finding;
+    }
+  }
+  return null;
+}
+
+/**
+ * Groups each run of consecutive added lines into one block so a credential
+ * split across `+` lines is still seen. Headers, context lines, removed lines,
+ * file boundaries, and heredoc wrappers end the run and are never scanned.
+ * Trailing carriage returns are removed before a line is added to a block.
+ */
+function patchAddedBlocks(patchText: string): string[] {
+  const blocks: string[] = [];
+  let current: string[] = [];
+  for (const line of patchText.split("\n")) {
+    const normalized = line.endsWith("\r") ? line.slice(0, -1) : line;
+    if (normalized.startsWith("+")) {
+      current.push(normalized.slice(1));
+      continue;
+    }
+    if (current.length > 0) {
+      blocks.push(current.join("\n"));
+      current = [];
+    }
+  }
+  if (current.length > 0) {
+    blocks.push(current.join("\n"));
+  }
+  return blocks;
+}
+
+/** Scans runs of added patch lines and fails closed on oversized input. */
+function scanPatchForSecrets(patchText: string): string | null {
+  if (patchText.length > MAX_SCAN_CHARS * 2) {
+    return "Unscanned content exceeds the safe scan limit";
+  }
+  for (const block of patchAddedBlocks(patchText)) {
+    const finding = scanForSecrets(block);
     if (finding !== null) {
       return finding;
     }
@@ -175,7 +333,7 @@ export function guardToolCall(
   const strings: string[] = [];
   collectContentStrings(args, contentFields, 0, new WeakSet(), strings);
   for (const text of strings) {
-    const finding = scanForSecrets(text);
+    const finding = tool === "patch" ? scanPatchForSecrets(text) : scanForSecrets(text);
     if (finding !== null) {
       throw new Error(
         `Blocked by secrets-scanner: ${finding}. `
@@ -187,14 +345,14 @@ export function guardToolCall(
 }
 
 /**
- * V2 plugin definition. Registers a tool execution hook that scans write and
- * edit inputs before they reach the filesystem.
+ * V2 plugin definition. Registers a tool execution hook that scans write,
+ * edit, and patch inputs before they reach the filesystem.
  */
 export const SecretsScannerPlugin = Plugin.define({
   id: "agent-skills.secrets-scanner",
   async setup(context) {
     await context.tool.hook("execute.before", async (event) => {
-      if (event.tool !== "write" && event.tool !== "edit") {
+      if (event.tool !== "write" && event.tool !== "edit" && event.tool !== "patch") {
         return;
       }
       guardToolCall(event.tool, event.input, CONTENT_FIELDS[event.tool]);

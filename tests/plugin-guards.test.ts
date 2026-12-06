@@ -6,6 +6,14 @@ import { findDangerousCommand, ToolGuardianPlugin } from "../plugin/tool-guardia
 const ENCRYPTED_PRIVATE_KEY_HEADER = ["-----BEGIN ", "ENCRYPTED ", "PRIVATE KEY-----"].join("");
 const AWS_ACCESS_KEY = "AKIA" + "IOSFODNN7EXAMPLE";
 const SHORT_PASSWORD_ASSIGNMENT = "password=" + "hunter2";
+const SHORT_SECRET_VALUE = "hunter" + "2";
+const LONG_SECRET_VALUE = "correct-" + "horse-" + "battery";
+const GENERATED_CREDENTIAL_VALUE = "a1b2c3d4" + "e5f6g7h8";
+const OPENAI_CREDENTIAL_VALUE = "a1b2c3d4" + "e5f6g7h8" + "i9j0";
+const URL_PASSWORD_VALUE = "s3cr3t" + "pass";
+const GITHUB_FINE_GRAINED_TOKEN = `github_pat_${"A".repeat(22)}_${"B".repeat(59)}`;
+// eslint-disable-next-line no-template-curly-in-string -- literal placeholder value under test
+const TEMPLATE_PLACEHOLDER_ASSIGNMENT = "password: \"${DB_PASSWORD}\"";
 
 type HookCallback = (event: never) => Promise<void>;
 
@@ -147,6 +155,179 @@ describe("Secrets Scanner", () => {
     }));
     expect(() => guardToolCall("write", { fields })).toThrow(/secrets-scanner/);
   });
+
+  it("blocks every required credential format", () => {
+    const mustBlock = [
+      `password: "${SHORT_SECRET_VALUE}"`,
+      `passwd="${SHORT_SECRET_VALUE}"`,
+      `pwd = "${SHORT_SECRET_VALUE}"`,
+      `"password": "${LONG_SECRET_VALUE}"`,
+      `DB_PASSWORD="${LONG_SECRET_VALUE}"`,
+      `OPENAI_API_KEY="${OPENAI_CREDENTIAL_VALUE}"`,
+      `token: "${GENERATED_CREDENTIAL_VALUE}"`,
+      `secret = "${GENERATED_CREDENTIAL_VALUE}"`,
+      `refresh_token = "${GENERATED_CREDENTIAL_VALUE}"`,
+      `private_key = "${GENERATED_CREDENTIAL_VALUE}"`,
+      `DATABASE_URL=postgres://admin:${URL_PASSWORD_VALUE}@db.internal:5432/app`,
+      GITHUB_FINE_GRAINED_TOKEN,
+    ];
+    for (const sample of mustBlock) {
+      expect(scanForSecrets(sample)).not.toBeNull();
+    }
+  });
+
+  it("never echoes a generic credential value in a finding", () => {
+    const mustBlock = [
+      `password: "${SHORT_SECRET_VALUE}"`,
+      `"password": "${LONG_SECRET_VALUE}"`,
+      `DB_PASSWORD="${LONG_SECRET_VALUE}"`,
+      `DATABASE_URL=postgres://admin:${URL_PASSWORD_VALUE}@db.internal:5432/app`,
+    ];
+    const fragments = [SHORT_SECRET_VALUE, URL_PASSWORD_VALUE, "correct", "horse", "battery"];
+    for (const sample of mustBlock) {
+      const finding = scanForSecrets(sample);
+      expect(finding).not.toBeNull();
+      for (const fragment of fragments) {
+        expect(finding).not.toContain(fragment);
+      }
+    }
+  });
+
+  it("allows the documented non-secret values", () => {
+    const mustAllow = [
+      TEMPLATE_PLACEHOLDER_ASSIGNMENT,
+      `apiKey: "your-api-key-here"`,
+      `authToken: "<token-from-env>"`,
+      `const apiKey = process.env.API_KEY`,
+      `const API_KEY = SOME_LONG_CONSTANT_2;`,
+      `interface Login { password: string; token: string }`,
+      `const token = getToken();`,
+      `max_tokens: 4096`,
+      `tokenizer: "cl100k_base"`,
+      `password: ""`,
+      `password: "Password"`,
+      `"password": "Kata sandi"`,
+      `"password": "Enter your password"`,
+      `private_key_path: "./certs/server.key"`,
+      `DATABASE_URL=postgres://localhost:5432/app`,
+      `DATABASE_URL=postgres://user:<password>@localhost:5432/app`,
+    ];
+    for (const sample of mustAllow) {
+      expect(scanForSecrets(sample)).toBeNull();
+    }
+  });
+
+  it("keeps blocking long passphrases that main detected", () => {
+    const mustBlock = [
+      `password: "${"correct" + " horse battery staple"}"`,
+      `password = "${"My" + " Secret Passphrase"}"`,
+      `client_secret: "${"blue river" + " stone lamp"}"`,
+    ];
+    for (const sample of mustBlock) {
+      expect(scanForSecrets(sample)).toMatch(/Hardcoded credential assignment/);
+    }
+  });
+
+  it("allows newly covered generic names, paths, and variable URLs", () => {
+    const mustAllow = [
+      `pwd = "/home/runner/work/app2"`,
+      `secret: "s3"`,
+      `token: "utf8"`,
+      `token: "refresh_token"`,
+      `token: "authentication"`,
+      `secret: "my-secret-name"`,
+      `max_token: 4096`,
+      `eos_token: 50256`,
+      `"password": "Min 8 characters"`,
+      `DATABASE_URL=postgres://postgres:postgres@localhost:5432/app`,
+      `DATABASE_URL=postgres://user:password@localhost:5432/app`,
+      `DATABASE_URL=postgres://app:$DB_PASSWORD@db:5432/app`,
+      `url = f"postgres://{user}:{password}@{host}/db"`,
+    ];
+    for (const sample of mustAllow) {
+      expect(scanForSecrets(sample)).toBeNull();
+    }
+  });
+
+  it("blocks a URL credential with an empty username", () => {
+    expect(scanForSecrets(`REDIS_URL=redis://:${URL_PASSWORD_VALUE}@cache:6379`)).toMatch(
+      /Hardcoded credential in connection URL/,
+    );
+  });
+
+  it("keeps blocking forms main detected with prefixes, quoting, and nesting", () => {
+    const bcryptValue = "$2b$10$" + "abcdefghijklmnopqrstuv";
+    const mustBlock = [
+      `db-password: "${"correct horse" + " battery staple"}"`,
+      `x-api-key: "${"abcd efgh" + " ijkl mnop"}"`,
+      `my-client_secret: "${"blue river" + " stone lamp"}"`,
+      `db-password: "${"/very/long/" + "secret/value"}"`,
+      `'password: "${"correct horse" + " battery staple"}"'`,
+      `secret: "password = 'abcdefgh12345678'"`,
+      `token: "x api_key='abcdefghijklmnop'"`,
+      `DB_PASSWORD="${bcryptValue}"`,
+      `DATABASE_URL=postgres://app:${bcryptValue}@db:5432/app`,
+    ];
+    for (const sample of mustBlock) {
+      expect(scanForSecrets(sample)).not.toBeNull();
+    }
+  });
+
+  it("allows short values under the second pass", () => {
+    expect(scanForSecrets(`password: "v2"`)).toBeNull();
+    expect(scanForSecrets(`api_key: "1"`)).toBeNull();
+  });
+
+  it("allows variable-like, path-like, and whitespace values in pass two", () => {
+    const mustAllow = [
+      `OPENAI_API_KEY="${"$OPENAI_API_KEY"}"`,
+      `DB_PASSWORD="${"$POSTGRES_PASSWORD"}"`,
+      `DB_PASSWORD="${"$env:DB_PASSWORD"}"`,
+      `DB_PASSWORD="${"$(cat /run/secrets/db)"}"`,
+      `DB_PASSWORD="${"/run/secrets/db_password"}"`,
+      `MY_PASSWORD: "Enter your password"`,
+      `confirm_password: "Confirm password"`,
+      `db_password: "{{ vault_db_password }}"`,
+      `"client_secret": "{{CLIENT_SECRET}}"`,
+      `max_token = 128000`,
+      `eos_token: 128009`,
+    ];
+    for (const sample of mustAllow) {
+      expect(scanForSecrets(sample)).toBeNull();
+    }
+  });
+
+  it("blocks compound fields and names the full field", () => {
+    const value = "AbCdEfGh" + "IjKlMnOpQrSt";
+    const cases: Array<[string, string]> = [
+      [`"client_secret": "${value}"`, "client_secret"],
+      [`"access_token": "${value}"`, "access_token"],
+      [`"auth_token": "${value}"`, "auth_token"],
+      [`"refresh_token": "${value}"`, "refresh_token"],
+      [`MY_CLIENT_SECRET= "${value}"`, "client_secret"],
+      [`GH_ACCESS_TOKEN: "${value}"`, "access_token"],
+    ];
+    for (const [sample, field] of cases) {
+      const finding = scanForSecrets(sample);
+      expect(finding).toMatch(/Hardcoded credential assignment/);
+      expect(finding?.toLowerCase()).toContain(field);
+    }
+  });
+
+  it("still blocks concrete DB_PASSWORD values", () => {
+    expect(scanForSecrets(`DB_PASSWORD="hunter2x"`)).toMatch(/Hardcoded credential assignment/);
+    expect(scanForSecrets(`DB_PASSWORD="${"$2b$10$abcdefghijklmnopqrstuv"}"`)).toMatch(
+      /Hardcoded credential assignment/,
+    );
+    expect(scanForSecrets(`DB_PASSWORD=abcd1234efgh`)).toMatch(/Hardcoded credential assignment/);
+  });
+
+  it("does not backtrack on long repetitive input", () => {
+    const started = performance.now();
+    expect(scanForSecrets("a.".repeat(100_000))).toBeNull();
+    expect(scanForSecrets("a-".repeat(100_000))).toBeNull();
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
 });
 
 describe("Secrets Scanner plugin", () => {
@@ -213,6 +394,154 @@ describe("Secrets Scanner plugin", () => {
         },
       } as never),
     ).rejects.toThrow(/secrets-scanner/);
+  });
+
+  it("blocks patch calls that add a secret in Add File and Update File hunks", async () => {
+    const harness = createHarness();
+    await SecretsScannerPlugin.setup(harness.context);
+    const hook = getHook(harness.hooks.tool, "execute.before");
+
+    const addFile = [
+      "*** Begin Patch",
+      "*** Add File: config.ts",
+      `+password: "${SHORT_SECRET_VALUE}"`,
+      "*** End Patch",
+    ].join("\n");
+    await expect(hook({ tool: "patch", input: { patchText: addFile } } as never)).rejects.toThrow(
+      /secrets-scanner/,
+    );
+
+    const updateFile = [
+      "*** Begin Patch",
+      "*** Update File: config.ts",
+      "@@ config",
+      `-password: "${SHORT_SECRET_VALUE}"`,
+      `+token: "${GENERATED_CREDENTIAL_VALUE}"`,
+      "*** End Patch",
+    ].join("\n");
+    await expect(hook({ tool: "patch", input: { patchText: updateFile } } as never)).rejects.toThrow(
+      /secrets-scanner/,
+    );
+
+    const moveFile = [
+      "*** Begin Patch",
+      "*** Update File: old.ts",
+      "*** Move to: new.ts",
+      "@@ config",
+      `+secret = "${GENERATED_CREDENTIAL_VALUE}"`,
+      "*** End Patch",
+    ].join("\n");
+    await expect(hook({ tool: "patch", input: { patchText: moveFile } } as never)).rejects.toThrow(
+      /secrets-scanner/,
+    );
+  });
+
+  it("blocks secrets in later files, CRLF patches, and heredoc-wrapped patches", async () => {
+    const harness = createHarness();
+    await SecretsScannerPlugin.setup(harness.context);
+    const hook = getHook(harness.hooks.tool, "execute.before");
+
+    const multipleFiles = [
+      "*** Begin Patch",
+      "*** Add File: first.ts",
+      "+const greeting = 'hello';",
+      "*** Add File: second.ts",
+      `+DB_PASSWORD="${LONG_SECRET_VALUE}"`,
+      "*** End Patch",
+    ].join("\n");
+    await expect(hook({ tool: "patch", input: { patchText: multipleFiles } } as never)).rejects.toThrow(
+      /secrets-scanner/,
+    );
+
+    const crlf = [
+      "*** Begin Patch",
+      "*** Add File: config.ts",
+      `+password: "${SHORT_SECRET_VALUE}"`,
+      "*** End Patch",
+    ].join("\r\n");
+    await expect(hook({ tool: "patch", input: { patchText: crlf } } as never)).rejects.toThrow(/secrets-scanner/);
+
+    const heredoc = [
+      "cat <<'PATCH'",
+      "*** Begin Patch",
+      "*** Add File: config.ts",
+      `+password: "${SHORT_SECRET_VALUE}"`,
+      "*** End Patch",
+      "PATCH",
+    ].join("\n");
+    await expect(hook({ tool: "patch", input: { patchText: heredoc } } as never)).rejects.toThrow(/secrets-scanner/);
+  });
+
+  it("blocks credentials split across consecutive added lines", async () => {
+    const harness = createHarness();
+    await SecretsScannerPlugin.setup(harness.context);
+    const hook = getHook(harness.hooks.tool, "execute.before");
+
+    const splitPassword = [
+      "*** Begin Patch",
+      "*** Update File: config.ts",
+      "@@ config",
+      "+const password =",
+      `+  "${SHORT_SECRET_VALUE}";`,
+      "*** End Patch",
+    ].join("\n");
+    await expect(hook({ tool: "patch", input: { patchText: splitPassword } } as never)).rejects.toThrow(
+      /secrets-scanner/,
+    );
+
+    const splitApiKey = [
+      "*** Begin Patch",
+      "*** Add File: config.ts",
+      `+"api_key":`,
+      `+  "${GENERATED_CREDENTIAL_VALUE}"`,
+      "*** End Patch",
+    ].join("\n");
+    await expect(hook({ tool: "patch", input: { patchText: splitApiKey } } as never)).rejects.toThrow(
+      /secrets-scanner/,
+    );
+
+    const separated = [
+      "*** Begin Patch",
+      "*** Add File: first.ts",
+      "+const password =",
+      "*** Add File: second.ts",
+      `+  "${SHORT_SECRET_VALUE}";`,
+      "*** End Patch",
+    ].join("\n");
+    await expect(hook({ tool: "patch", input: { patchText: separated } } as never)).resolves.toBeUndefined();
+  });
+
+  it("allows patches that only remove a secret or add safe lines", async () => {
+    const harness = createHarness();
+    await SecretsScannerPlugin.setup(harness.context);
+    const hook = getHook(harness.hooks.tool, "execute.before");
+
+    const removal = [
+      "*** Begin Patch",
+      "*** Update File: config.ts",
+      "@@ config",
+      `-password: "${SHORT_SECRET_VALUE}"`,
+      "*** End Patch",
+    ].join("\n");
+    await expect(hook({ tool: "patch", input: { patchText: removal } } as never)).resolves.toBeUndefined();
+
+    const safe = [
+      "*** Begin Patch",
+      "*** Add File: config.ts",
+      "+const token = process.env.TOKEN;",
+      "*** End Patch",
+    ].join("\n");
+    await expect(hook({ tool: "patch", input: { patchText: safe } } as never)).resolves.toBeUndefined();
+  });
+
+  it("fails closed on oversized patch text", async () => {
+    const harness = createHarness();
+    await SecretsScannerPlugin.setup(harness.context);
+    const hook = getHook(harness.hooks.tool, "execute.before");
+
+    await expect(hook({ tool: "patch", input: { patchText: "x".repeat(250_000) } } as never)).rejects.toThrow(
+      /Unscanned content/,
+    );
   });
 });
 
