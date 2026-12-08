@@ -140,12 +140,17 @@ flowchart LR
 | `src/lib/install/manifest.ts` | Validates, reads, and atomically writes `.agent-skills-manifest.json` |
 | `src/lib/install/plan.ts` | Classifies each path as create, update, delete, or keep and reports conflicts |
 | `src/lib/install/config-merge.ts` | Parses JSONC strictly, deep-merges config defaults, wires instructions, and migrates `subagent_depth` |
-| `src/lib/install/execute.ts` | Runs the plan, writes configs, persists the manifest, and reports counts |
+| `src/lib/install/execute.ts` | Validates delete containment, runs the plan, writes configs, persists the manifest, and reports counts |
 
 The planner never writes. `installCommand` aborts before execution when
 replace or symlink mode sees an unmanaged conflict without `--force`, or when
 a config cannot be parsed without `--force`. Backups run only when the plan
 contains changes, and the manifest is written atomically after the files.
+Before the first create, update, or delete, the executor verifies that every
+delete destination's real parent stays inside the config root, reusing the same
+containment rule as writes; a refusal throws and leaves the config root
+untouched. A missing destination is a no-op delete, and removing a symlink
+destination removes only the link.
 
 Config sources are the config-root files plus `OPENCODE_CONFIG` and
 `OPENCODE_CONFIG`. Terminal client settings are written to `cli.json`; legacy

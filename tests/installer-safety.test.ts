@@ -1,5 +1,5 @@
 import type { ConfigEnvironmentSnapshot, InstallerFixture } from "./installer-fixture";
-import { mkdir, readdir, readFile, rm, symlink } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { parseJSONC } from "confbox";
@@ -303,6 +303,138 @@ describe("Installer safety", () => {
         skipBackup: true,
       }),
     ).rejects.toThrow("Refusing to write outside");
+  });
+
+  it("refuses to delete a stale managed file through a parent directory linked outside the config root", async () => {
+    const fixture = await createFixture();
+    await installCommand({
+      source: fixture.repo,
+      targetDir: fixture.target,
+      skipBackup: true,
+    });
+
+    const outside = join(fixture.sandbox, "outside");
+    await rename(join(fixture.target, "agents"), outside);
+    await symlink(outside, join(fixture.target, "agents"), "junction");
+    await rm(join(fixture.repo, "agents/orchestrator.md"));
+
+    expect(
+      installCommand({
+        source: fixture.repo,
+        targetDir: fixture.target,
+        skipBackup: true,
+      }),
+    ).rejects.toThrow("Refusing to write outside");
+
+    expect(await pathExists(join(outside, "orchestrator.md"))).toBe(true);
+  });
+
+  it("still deletes a stale managed file in a normal directory", async () => {
+    const fixture = await createFixture();
+    await installCommand({
+      source: fixture.repo,
+      targetDir: fixture.target,
+      skipBackup: true,
+    });
+
+    await rm(join(fixture.repo, "commands/ship.md"));
+
+    const result = await installCommand({
+      source: fixture.repo,
+      targetDir: fixture.target,
+      skipBackup: true,
+    });
+
+    expect(result.deleted).toBe(1);
+    expect(await pathExists(join(fixture.target, "commands/ship.md"))).toBe(false);
+  });
+
+  it("removes only a stale symlink destination and never its target", async () => {
+    const fixture = await createFixture();
+    await installCommand({
+      source: fixture.repo,
+      targetDir: fixture.target,
+      skipBackup: true,
+    });
+
+    const linkPath = join(fixture.target, "agents/linked.md");
+    const targetPath = join(fixture.target, "agents/qa-engineer.md");
+    try {
+      await symlink(targetPath, linkPath, "file");
+    }
+    catch {
+      // File symlinks need Windows developer mode; skip where they are unavailable.
+      return;
+    }
+
+    const manifestPath = join(fixture.target, ".agent-skills-manifest.json");
+    const manifest = JSON.parse(await readFile(manifestPath, "utf-8")) as {
+      files: Record<string, unknown>;
+    };
+    manifest.files["agents/linked.md"] = manifest.files["agents/qa-engineer.md"];
+    await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf-8");
+
+    await installCommand({
+      source: fixture.repo,
+      targetDir: fixture.target,
+      skipBackup: true,
+    });
+
+    expect(await pathExists(linkPath)).toBe(false);
+    expect(await pathExists(targetPath)).toBe(true);
+  });
+
+  it("does not delete through a linked parent during a dry run", async () => {
+    const fixture = await createFixture();
+    await installCommand({
+      source: fixture.repo,
+      targetDir: fixture.target,
+      skipBackup: true,
+    });
+
+    const outside = join(fixture.sandbox, "outside");
+    await rename(join(fixture.target, "agents"), outside);
+    await symlink(outside, join(fixture.target, "agents"), "junction");
+    await rm(join(fixture.repo, "agents/orchestrator.md"));
+
+    await expect(
+      installCommand({
+        source: fixture.repo,
+        targetDir: fixture.target,
+        dryRun: true,
+        skipBackup: true,
+      }),
+    ).resolves.toBeDefined();
+
+    expect(await pathExists(join(outside, "orchestrator.md"))).toBe(true);
+  });
+
+  it("validates every delete before changing anything in the config root", async () => {
+    const fixture = await createFixture();
+    await installCommand({
+      source: fixture.repo,
+      targetDir: fixture.target,
+      skipBackup: true,
+    });
+
+    const outside = join(fixture.sandbox, "outside");
+    await rename(join(fixture.target, "skills/alpha/references"), outside);
+    await symlink(outside, join(fixture.target, "skills/alpha/references"), "junction");
+    await rm(join(fixture.repo, "commands/ship.md"));
+    await rm(join(fixture.repo, "skills/alpha/references/notes.md"));
+    await writeFixtureFile(fixture.repo, "agents/new-agent.md", "new agent");
+
+    await expect(
+      installCommand({
+        source: fixture.repo,
+        targetDir: fixture.target,
+        skipBackup: true,
+      }),
+    ).rejects.toThrow("Refusing to write outside");
+
+    expect(await pathExists(join(fixture.target, "commands/ship.md"))).toBe(true);
+    expect(await pathExists(join(outside, "notes.md"))).toBe(true);
+    expect(await pathExists(join(fixture.target, "agents/new-agent.md"))).toBe(false);
   });
 
   it("does not create a sibling .agents directory", async () => {
