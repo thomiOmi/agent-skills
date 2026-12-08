@@ -318,7 +318,7 @@ describe("Installer safety", () => {
     await symlink(outside, join(fixture.target, "agents"), "junction");
     await rm(join(fixture.repo, "agents/orchestrator.md"));
 
-    expect(
+    await expect(
       installCommand({
         source: fixture.repo,
         targetDir: fixture.target,
