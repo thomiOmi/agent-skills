@@ -88,6 +88,8 @@ export const MyPlugin = Plugin.define({
 export default MyPlugin;
 ```
 
+Only the tool domain's `execute.before` hook is documented as able to reject a call; other hooks, including `shell.create.before`, have no documented failure channel.
+
 ### Disabling plugins
 
 Plugins are enabled/disabled through the `plugins` array in `opencode.jsonc`. Prefix a plugin ID with `-` to disable it:

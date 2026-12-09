@@ -724,13 +724,71 @@ describe("Tool Guardian", () => {
 });
 
 describe("Tool Guardian plugin", () => {
-  it("blocks destructive shell commands and allows safe commands", async () => {
+  it("registers both a tool execute.before hook and a shell create.before hook", async () => {
+    const harness = createHarness();
+    await ToolGuardianPlugin.setup(harness.context);
+
+    expect(harness.hooks.tool["execute.before"]).toBeDefined();
+    expect(harness.hooks.shell["create.before"]).toBeDefined();
+  });
+
+  it("blocks destructive shell commands through the shell hook", async () => {
     const harness = createHarness();
     await ToolGuardianPlugin.setup(harness.context);
     const hook = getHook(harness.hooks.shell, "create.before");
 
     await expect(hook({ command: "rm -rf /" } as never)).rejects.toThrow(/tool-guardian/);
     await expect(hook({ command: "bun run test" } as never)).resolves.toBeUndefined();
+    await expect(hook({ command: "" } as never)).resolves.toBeUndefined();
+    await expect(hook({} as never)).resolves.toBeUndefined();
+  });
+
+  it("blocks destructive shell commands and allows safe commands", async () => {
+    const harness = createHarness();
+    await ToolGuardianPlugin.setup(harness.context);
+    const hook = getHook(harness.hooks.tool, "execute.before");
+
+    await expect(
+      hook({ tool: "shell", input: { command: "rm -rf /" } } as never),
+    ).rejects.toThrow(/tool-guardian/);
+    await expect(
+      hook({ tool: "shell", input: { command: "git push --force origin main" } } as never),
+    ).rejects.toThrow(/tool-guardian/);
+
+    await expect(
+      hook({ tool: "shell", input: { command: "ls -la" } } as never),
+    ).resolves.toBeUndefined();
+    await expect(
+      hook({ tool: "shell", input: { command: "rm -rf node_modules" } } as never),
+    ).resolves.toBeUndefined();
+    await expect(
+      hook({ tool: "shell", input: { command: "git push --force-with-lease origin feature" } } as never),
+    ).resolves.toBeUndefined();
+  });
+
+  it("ignores other tools", async () => {
+    const harness = createHarness();
+    await ToolGuardianPlugin.setup(harness.context);
+    const hook = getHook(harness.hooks.tool, "execute.before");
+
+    await expect(
+      hook({ tool: "write", input: { content: "rm -rf /" } } as never),
+    ).resolves.toBeUndefined();
+    await expect(
+      hook({ tool: "edit", input: { newString: "rm -rf /" } } as never),
+    ).resolves.toBeUndefined();
+    await expect(
+      hook({ tool: "patch", input: { patchText: "+rm -rf /" } } as never),
+    ).resolves.toBeUndefined();
+  });
+
+  it("ignores a missing or non-string command", async () => {
+    const harness = createHarness();
+    await ToolGuardianPlugin.setup(harness.context);
+    const hook = getHook(harness.hooks.tool, "execute.before");
+
+    await expect(hook({ tool: "shell", input: {} } as never)).resolves.toBeUndefined();
+    await expect(hook({ tool: "shell", input: { command: 42 } } as never)).resolves.toBeUndefined();
   });
 });
 
