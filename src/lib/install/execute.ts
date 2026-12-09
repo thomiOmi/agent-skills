@@ -7,13 +7,14 @@ import type {
   PlannedAction,
   PlannedFile,
 } from "./types";
-import { chmod, cp, mkdir, realpath, rename, rm, stat, symlink } from "node:fs/promises";
+import { chmod, cp, lstat, mkdir, realpath, rename, rm, stat, symlink } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import process from "node:process";
 import { consola } from "consola";
 import { backupGlobal } from "../backup";
 import { writeConfigFile } from "./config-merge";
 import { createManifest, getManifestPath, writeManifest } from "./manifest";
+import { isNotFoundError } from "./utils";
 
 export interface ExecuteInstallOptions {
   plan: InstallPlan;
@@ -62,6 +63,14 @@ export async function executeInstall(
   if (dryRun) {
     logDryRun(plan);
     return countPlan(plan, backupPath);
+  }
+
+  // Validate every delete target before the first change so a refusal leaves
+  // the config root untouched, including other safe deletes.
+  for (const file of plan.files) {
+    if (file.action === "delete") {
+      await assertDeleteInsideRoot(file, plan.configRoot);
+    }
   }
 
   const installedModes = new Map<string, ManagedFileMode>();
@@ -139,9 +148,33 @@ async function installFile(
 }
 
 /**
+ * Verifies a delete destination's real parent stays inside the config root.
+ *
+ * A missing destination is a no-op delete (force: true), so it needs no
+ * containment check. The final path component is never followed: removing a
+ * symlink removes only the link.
+ *
+ * @param file Planned file about to be deleted.
+ * @param configRoot Absolute OpenCode config root.
+ * @throws Error when a symlinked parent resolves outside the config root.
+ */
+async function assertDeleteInsideRoot(file: PlannedFile, configRoot: string): Promise<void> {
+  try {
+    await lstat(file.destinationPath);
+  }
+  catch (error) {
+    if (isNotFoundError(error)) {
+      return;
+    }
+    throw error;
+  }
+  await assertParentInsideRoot(file, configRoot);
+}
+
+/**
  * Verifies that a destination's real parent directory stays inside the config root.
  *
- * @param file Planned file whose destination is about to be written.
+ * @param file Planned file whose destination is about to be written or deleted.
  * @param configRoot Absolute OpenCode config root.
  * @throws Error when a symlinked parent resolves outside the config root.
  */
