@@ -3,11 +3,15 @@ import { Plugin } from "@opencode/plugin";
 /**
  * Tool Guardian - blocks irreversible destructive bash commands.
  *
- * Inspects `shell` tool calls through the tool domain's `execute.before`
- * hook, where a thrown error rejects the call before it runs. The shell
- * domain's `create.before` hook is not used: its failure channel is `never`,
- * so a throw there is a defect rather than a reliable block. Throws on
- * commands that are catastrophic or hard to reverse:
+ * Inspects shell commands through two hooks. The tool domain's
+ * `execute.before` hook is the documented path for rejecting a call, and it
+ * covers `shell` tool calls. The shell domain's `create.before` hook is also
+ * registered as a backstop for Shell.create callers that do not go through the
+ * shell tool, such as automations and shell commands run directly from a
+ * session. Its throw was observed to fail the call on OpenCode 2.4.6, but the
+ * types declare `never` as its failure channel, so that blocking is
+ * undocumented behavior that may change. Throws on commands that are
+ * catastrophic or hard to reverse:
  * - recursive force delete targeting filesystem roots, home, or wildcards,
  *   including glob forms (`/*`, `~/*`, `$HOME/*`, `C:\*`), quoted home vars
  *   (`"$HOME"`, `"$env:USERPROFILE"`), traversal forms that resolve to a
@@ -309,9 +313,11 @@ export function guardBashCommand(command: string): void {
 }
 
 /**
- * V2 plugin definition. Registers a tool execution hook that inspects the
- * `shell` tool's `command` input before the command starts; every other tool
- * is ignored.
+ * V2 plugin definition. Registers both a tool execution hook, which inspects
+ * the `shell` tool's `command` input (the documented way to reject a call and
+ * the only one covering every tool invocation), and a shell creation hook as a
+ * backstop for other Shell.create callers. Both delegate to
+ * guardBashCommand; every other tool is ignored.
  */
 export const ToolGuardianPlugin = Plugin.define({
   id: "agent-skills.tool-guardian",
@@ -325,6 +331,12 @@ export const ToolGuardianPlugin = Plugin.define({
         return;
       }
       guardBashCommand(input.command);
+    });
+    await context.shell.hook("create.before", async (event) => {
+      if (!event.command) {
+        return;
+      }
+      guardBashCommand(event.command);
     });
   },
 });

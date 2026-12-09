@@ -724,12 +724,23 @@ describe("Tool Guardian", () => {
 });
 
 describe("Tool Guardian plugin", () => {
-  it("registers a tool execute.before hook and no shell hook", async () => {
+  it("registers both a tool execute.before hook and a shell create.before hook", async () => {
     const harness = createHarness();
     await ToolGuardianPlugin.setup(harness.context);
 
     expect(harness.hooks.tool["execute.before"]).toBeDefined();
-    expect(harness.hooks.shell["create.before"]).toBeUndefined();
+    expect(harness.hooks.shell["create.before"]).toBeDefined();
+  });
+
+  it("blocks destructive shell commands through the shell hook", async () => {
+    const harness = createHarness();
+    await ToolGuardianPlugin.setup(harness.context);
+    const hook = getHook(harness.hooks.shell, "create.before");
+
+    await expect(hook({ command: "rm -rf /" } as never)).rejects.toThrow(/tool-guardian/);
+    await expect(hook({ command: "bun run test" } as never)).resolves.toBeUndefined();
+    await expect(hook({ command: "" } as never)).resolves.toBeUndefined();
+    await expect(hook({} as never)).resolves.toBeUndefined();
   });
 
   it("blocks destructive shell commands and allows safe commands", async () => {
