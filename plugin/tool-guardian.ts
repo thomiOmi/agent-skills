@@ -3,8 +3,11 @@ import { Plugin } from "@opencode/plugin";
 /**
  * Tool Guardian - blocks irreversible destructive bash commands.
  *
- * Intercepts shell commands before execution and throws on commands that
- * are catastrophic or hard to reverse:
+ * Inspects `shell` tool calls through the tool domain's `execute.before`
+ * hook, where a thrown error rejects the call before it runs. The shell
+ * domain's `create.before` hook is not used: its failure channel is `never`,
+ * so a throw there is a defect rather than a reliable block. Throws on
+ * commands that are catastrophic or hard to reverse:
  * - recursive force delete targeting filesystem roots, home, or wildcards,
  *   including glob forms (`/*`, `~/*`, `$HOME/*`, `C:\*`), quoted home vars
  *   (`"$HOME"`, `"$env:USERPROFILE"`), traversal forms that resolve to a
@@ -306,17 +309,22 @@ export function guardBashCommand(command: string): void {
 }
 
 /**
- * V2 plugin definition. Registers a shell creation hook so destructive
- * commands are blocked before the command starts.
+ * V2 plugin definition. Registers a tool execution hook that inspects the
+ * `shell` tool's `command` input before the command starts; every other tool
+ * is ignored.
  */
 export const ToolGuardianPlugin = Plugin.define({
   id: "agent-skills.tool-guardian",
   async setup(context) {
-    await context.shell.hook("create.before", async (event) => {
-      if (!event.command) {
+    await context.tool.hook("execute.before", async (event) => {
+      if (event.tool !== "shell") {
         return;
       }
-      guardBashCommand(event.command);
+      const input = event.input as { command?: unknown } | null | undefined;
+      if (typeof input?.command !== "string" || input.command === "") {
+        return;
+      }
+      guardBashCommand(input.command);
     });
   },
 });
