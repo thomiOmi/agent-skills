@@ -721,6 +721,88 @@ describe("Tool Guardian", () => {
     expect(findDangerousCommand("echo rm -rf /")).toBeNull();
     expect(findDangerousCommand("echo rm -rf ~")).toBeNull();
   });
+
+  it("blocks wrapper shell and bypass forms", () => {
+    expect(findDangerousCommand("bash -c \"rm -rf /\"")).not.toBeNull();
+    expect(findDangerousCommand("sh -c \"rm -rf /\"")).not.toBeNull();
+    expect(findDangerousCommand("bash -lc \"git push --force origin main\"")).not.toBeNull();
+    expect(findDangerousCommand("/bin/rm -rf /")).not.toBeNull();
+    expect(findDangerousCommand("rm -r /")).not.toBeNull();
+    expect(findDangerousCommand("rm -rf **")).not.toBeNull();
+    expect(findDangerousCommand("del /s /q %USERPROFILE%")).not.toBeNull();
+    expect(findDangerousCommand("rd /s /q C:\\")).not.toBeNull();
+    expect(findDangerousCommand("ri -Recurse -Force C:\\")).not.toBeNull();
+    expect(findDangerousCommand("rm -rf " + "\\\\?\\C:\\")).not.toBeNull();
+  });
+
+  it("still blocks commands it blocked before", () => {
+    expect(findDangerousCommand("rm -rf /")).not.toBeNull();
+    expect(findDangerousCommand("rm -rf ~")).not.toBeNull();
+    expect(findDangerousCommand("rm -rf *")).not.toBeNull();
+    expect(findDangerousCommand("sudo rm -rf /")).not.toBeNull();
+    expect(findDangerousCommand("cd x && rm -rf /")).not.toBeNull();
+    expect(findDangerousCommand("rm -rf $HOME")).not.toBeNull();
+    expect(findDangerousCommand("rm -fr /")).not.toBeNull();
+    expect(findDangerousCommand("rm --recursive --force /")).not.toBeNull();
+    expect(findDangerousCommand("del /s /q C:\\")).not.toBeNull();
+    expect(findDangerousCommand("rmdir /s /q C:\\")).not.toBeNull();
+    expect(findDangerousCommand("Remove-Item -Recurse -Force C:\\")).not.toBeNull();
+    expect(findDangerousCommand("rm -rf /*")).not.toBeNull();
+    expect(findDangerousCommand("git push --force origin main")).not.toBeNull();
+  });
+
+  it("blocks wrapper shells in quoted and nested forms", () => {
+    expect(findDangerousCommand("bash -c 'rm -rf /'")).not.toBeNull();
+    expect(findDangerousCommand("zsh -c \"rm -rf ~\"")).not.toBeNull();
+    expect(findDangerousCommand("bash -lc \"rm -rf /\"")).not.toBeNull();
+    expect(findDangerousCommand("sh -ic 'rm -rf /'")).not.toBeNull();
+    expect(findDangerousCommand("pwsh -NoProfile -Command \"Remove-Item -Recurse -Force C:\\\"")).not.toBeNull();
+    expect(findDangerousCommand("cmd /c del /s /q C:\\")).not.toBeNull();
+    expect(findDangerousCommand("eval \"rm -rf /\"")).not.toBeNull();
+    expect(findDangerousCommand("env bash -c \"rm -rf /\"")).not.toBeNull();
+    expect(findDangerousCommand("bash -c bash -c bash -c rm -rf /")).not.toBeNull();
+  });
+
+  it("does not inspect a fourth wrapper level", () => {
+    // Decision: wrappers are opened at most 3 levels deep, so this chain of
+    // four wrappers is not inspected and stays allowed.
+    expect(findDangerousCommand("bash -c bash -c bash -c bash -c rm -rf /")).toBeNull();
+  });
+
+  it("blocks recursive deletes without a force flag on catastrophic targets", () => {
+    expect(findDangerousCommand("rm -r /")).not.toBeNull();
+    expect(findDangerousCommand("rm -r ~")).not.toBeNull();
+    expect(findDangerousCommand("Remove-Item -Recurse C:\\")).not.toBeNull();
+    expect(findDangerousCommand("rd /s C:\\")).not.toBeNull();
+    expect(findDangerousCommand("/usr/bin/rm -rf ~")).not.toBeNull();
+    expect(findDangerousCommand("erase /s /q C:\\")).not.toBeNull();
+    expect(findDangerousCommand("del /s /q %SYSTEMROOT%")).not.toBeNull();
+  });
+
+  it("allows safe commands", () => {
+    expect(findDangerousCommand("bun run test")).toBeNull();
+    expect(findDangerousCommand("git status")).toBeNull();
+    expect(findDangerousCommand("git push --force-with-lease origin feature")).toBeNull();
+    expect(findDangerousCommand("rm -rf node_modules")).toBeNull();
+    expect(findDangerousCommand("rm -rf ./dist")).toBeNull();
+    expect(findDangerousCommand("rm -r ./tmp")).toBeNull();
+    expect(findDangerousCommand("Remove-Item -Recurse -Force ./scratch-dir")).toBeNull();
+    expect(findDangerousCommand("del /s /q .\\build")).toBeNull();
+    expect(findDangerousCommand("rd /s /q .\\dist")).toBeNull();
+    expect(findDangerousCommand("bash -c \"bun run lint\"")).toBeNull();
+    expect(findDangerousCommand("sh -c 'echo hello'")).toBeNull();
+    expect(findDangerousCommand("pwsh -Command \"Get-ChildItem\"")).toBeNull();
+    expect(findDangerousCommand("/bin/ls -la")).toBeNull();
+    expect(findDangerousCommand("ri ./scratch-dir")).toBeNull();
+  });
+
+  it("handles very long input quickly", () => {
+    const started = performance.now();
+    expect(findDangerousCommand("a".repeat(200_000))).toBeNull();
+    expect(findDangerousCommand(`bash -c "${"a".repeat(200_000)}"`)).toBeNull();
+    expect(findDangerousCommand(`rm -rf ${"a".repeat(200_000)}`)).toBeNull();
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
 });
 
 describe("Tool Guardian plugin", () => {
