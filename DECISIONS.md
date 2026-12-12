@@ -166,4 +166,7 @@ OpenCode V2 already gives `plan` and `build` the `subagent` permission by defaul
 - Agents that run verification may allow `shell` on `*`
 - Content and planning agents use `shell: ask` - usable with user confirmation, never silent
 - No custom agent grants `subagent: allow`; delegation belongs to the primary agent via OpenCode's native permission; no agent uses top-level `task`
+- Every agent ends its permissions with `subagent: deny` on `*`, because the last matching rule wins
 - Temperature belongs under `request.body.temperature`, not at the top level
+
+Dated note (2026-12-12): a read-only agent (`security-auditor`) started the built-in `general` agent in local history. In 100 recent local sessions there was 1 nested case; in 26 repo eval sessions there were 0. The evidence is small, and the transcript of the one nested case was not read. The template keeps `experimental.subagent_depth: 2` for now, and config merge keeps user values. The `subagent: deny` rule is the control that enforces the convention.

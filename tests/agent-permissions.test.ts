@@ -101,11 +101,35 @@ describe("Agent permissions", () => {
   });
 
   it("does not let custom agents launch nested subagents", () => {
-    const delegators = agents.filter(agent => agent.permissions.some(
-      permission => permission.action === "subagent" && permission.effect === "allow",
-    ));
+    for (const agent of agents) {
+      const subagentIndexes = agent.permissions.flatMap(
+        (permission, index) => permission.action === "subagent" ? [index] : [],
+      );
+      expect(subagentIndexes.length).toBe(1);
 
-    expect(delegators.map(agent => agent.fileName)).toEqual([]);
+      const lastIndex = subagentIndexes.at(-1) ?? -1;
+      const lastSubagent = agent.permissions[lastIndex];
+      expect(lastSubagent?.resource).toBe("*");
+      expect(lastSubagent?.effect).toBe("deny");
+      expect(agent.permissions.slice(lastIndex + 1).some(permission => permission.action === "subagent")).toBe(false);
+      expect(lastIndex).toBe(agent.permissions.length - 1);
+    }
+  });
+
+  it("tightens shell and edit permissions for planning and analysis agents", () => {
+    const expected: Array<[string, string, string]> = [
+      ["database-engineer.md", "shell", "ask"],
+      ["software-architect.md", "shell", "ask"],
+      ["data-analyst.md", "edit", "ask"],
+      ["refactor-planner.md", "edit", "ask"],
+    ];
+
+    for (const [fileName, action, effect] of expected) {
+      const agent = agents.find(candidate => candidate.fileName === fileName);
+      const permission = agent?.permissions.find(candidate => candidate.action === action);
+      expect(permission?.resource).toBe("*");
+      expect(permission?.effect).toBe(effect);
+    }
   });
 
   it("does not configure inert request-body sampling", () => {
