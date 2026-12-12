@@ -12,13 +12,16 @@ import { Plugin } from "@opencode/plugin";
  * types declare `never` as its failure channel, so that blocking is
  * undocumented behavior that may change. Throws on commands that are
  * catastrophic or hard to reverse:
- * - recursive force delete targeting filesystem roots, home, or wildcards,
- *   including glob forms (`/*`, `~/*`, `$HOME/*`, `C:\*`), quoted home vars
- *   (`"$HOME"`, `"$env:USERPROFILE"`), traversal forms that resolve to a
- *   root (`/.`, `/..`, `/tmp/..`), relative escapes (`../..`, `../*`), and
- *   uppercase flag variants (`-RF`, `-rF`)
- * - Windows-native `del` / `rmdir` with `/s` plus `/q` or `/f` against those
- *   same targets
+ * - recursive delete targeting filesystem roots, home, or wildcards (a force
+ *   flag is not required), including glob forms (`/*`, `~/*`, `$HOME/*`,
+ *   `C:\*`), quoted home vars (`"$HOME"`, `"$env:USERPROFILE"`), cmd vars
+ *   (`%USERPROFILE%` and similar), traversal forms that resolve to a root
+ *   (`/.`, `/..`, `/tmp/..`), relative escapes (`../..`, `../*`), a bare
+ *   wildcard (`*`, `**`), and uppercase flag variants (`-RF`, `-rF`)
+ * - Windows-native `del` / `rmdir` / `rd` / `erase` / `ri` with `/s` against
+ *   those same targets, also when the verb has a path prefix (`/bin/rm`)
+ * - wrapper shells (`bash -c`, `sh -c`, `pwsh -Command`, `cmd /c`, `eval`,
+ *   and similar) whose quoted script is checked again
  * - git force push (except a genuine --force-with-lease in the same invocation)
  * - filesystem creation/format tools (mkfs, fdisk, dd to /dev, format x:)
  * - DROP TABLE / DROP DATABASE / DROP SCHEMA statements
@@ -37,7 +40,7 @@ import { Plugin } from "@opencode/plugin";
  * to the `plugins` array in opencode.jsonc.
  */
 
-const DELETE_COMMAND = /^(?:rm|remove-item|del|rmdir)\b/i;
+const DELETE_VERBS = new Set(["rm", "remove-item", "del", "rmdir", "ri", "rd", "erase"]);
 const COMMAND_SEPARATOR = /[;&|\n()`]+/;
 // sudo/env options that consume a following argument before the command token.
 const OPTION_WITH_ARGUMENT = /^(?:-[ughDCpTtUr]|--(?:user|group|host|chdir|target|timeout))\s+\S+\s*/;
@@ -85,11 +88,25 @@ function hasRecursiveFlag(command: string): boolean {
     || /(?:^|\s)\/s(?:\s|$)/i.test(command); // cmd-style del / rmdir
 }
 
-function hasForceFlag(command: string): boolean {
-  // Case-insensitive so `-RF` and `-rF` cannot slip past the guard.
-  return /(?:^|\s)-\w*f/i.test(command)
-    || /(?:^|\s)(?:--force|-force)\b/i.test(command)
-    || /(?:^|\s)\/[qf](?:\s|$)/i.test(command); // cmd-style quiet / force
+/**
+ * Returns the base name of the first word of a subcommand, lowercased and
+ * without a path prefix, quotes, or a trailing `.exe`. The word must stay in
+ * command position, so `echo rm -rf /` has the base `echo` and stays safe.
+ */
+function commandWordBase(normalizedSubcommand: string): string {
+  const token = /^\S+/.exec(normalizedSubcommand.trimStart())?.[0] ?? "";
+  const unquoted = token.replace(/^["'`]+/, "").replace(/["'`]+$/, "");
+  const parts = unquoted.split(/[\\/]/);
+  let base = (parts.at(-1) ?? "").toLowerCase();
+  if (base.endsWith(".exe")) {
+    base = base.slice(0, -4);
+  }
+  return base;
+}
+
+/** True when the command word is a known delete verb, with or without a path. */
+function isDeleteCommand(normalizedSubcommand: string): boolean {
+  return DELETE_VERBS.has(commandWordBase(normalizedSubcommand));
 }
 
 /** Resolves a slash-prefixed path lexically; true when it lands on the root. */
@@ -116,9 +133,10 @@ function isRootBase(target: string): boolean {
 
 const HOME_BASE = /^(?:~[\w.-]*|\$HOME|\$\{HOME\})(\/.*)?$/;
 const PS_HOME_BASE = /^\$env:(?:USERPROFILE|HOME)(\/.*)?$/i;
+const CMD_VAR_BASE = /^(?:%USERPROFILE%|%HOMEPATH%|%HOMEDRIVE%|%SYSTEMDRIVE%|%SYSTEMROOT%)(\/.*)?$/i;
 
 function isHomeBase(target: string): boolean {
-  const match = HOME_BASE.exec(target) ?? PS_HOME_BASE.exec(target);
+  const match = HOME_BASE.exec(target) ?? PS_HOME_BASE.exec(target) ?? CMD_VAR_BASE.exec(target);
   if (!match) {
     return false;
   }
@@ -163,8 +181,12 @@ function isRelativeEscapeTarget(token: string): boolean {
  * `/*` and `~/*` are blocked while `./build/*` stays allowed.
  */
 function isCatastrophicTarget(rawToken: string): boolean {
-  const token = rawToken.replace(/["'`]/g, "").replace(/\\/g, "/");
-  if (token === "*") {
+  let token = rawToken.replace(/["'`]/g, "").replace(/\\/g, "/");
+  // Long-path prefixes are decoration: //?/C:/ must match as the drive root.
+  if (token.startsWith("//?/")) {
+    token = token.slice(4);
+  }
+  if (/^\*+$/.test(token)) {
     return true;
   }
   if (isRelativeEscapeTarget(token)) {
@@ -179,18 +201,20 @@ function isCatastrophicTarget(rawToken: string): boolean {
 }
 
 /**
- * True when any shell subcommand is a recursive force delete of a
- * catastrophic target. Splitting on shell separators prevents a trailing
- * `;`, `|`, or newline from hiding the dangerous operand inside a token.
+ * True when any shell subcommand is a recursive delete of a catastrophic
+ * target. A force flag is not required: `rm -r /` must block just like
+ * `rm -rf /`, while `rm -r ./dist` stays allowed because its target is not
+ * catastrophic. Splitting on shell separators prevents a trailing `;`, `|`,
+ * or newline from hiding the dangerous operand inside a token.
  */
-function isRecursiveForceDelete(command: string): boolean {
+function isRecursiveDelete(command: string): boolean {
   return command.split(COMMAND_SEPARATOR).some((subcommand) => {
     // Anchor the delete verb to command position so `echo rm -rf /` stays safe.
     const normalized = stripPrivilegePrefix(subcommand);
-    if (!DELETE_COMMAND.test(normalized)) {
+    if (!isDeleteCommand(normalized)) {
       return false;
     }
-    if (!hasRecursiveFlag(normalized) || !hasForceFlag(normalized)) {
+    if (!hasRecursiveFlag(normalized)) {
       return false;
     }
     return normalized.split(/\s+/).some(isCatastrophicTarget);
@@ -273,8 +297,142 @@ function isChmodRoot(command: string): boolean {
   });
 }
 
+const WRAPPER_SHELLS = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "ksh",
+  "fish",
+  "pwsh",
+  "powershell",
+  "cmd",
+  "eval",
+]);
+
+// Wrapper scripts are opened at most this many levels deep. A fourth level of
+// nesting is not inspected, so a depth-4 wrapper chain is allowed.
+const MAX_WRAPPER_DEPTH = 3;
+
+function skipSpaces(text: string, index: number): number {
+  let current = index;
+  while (current < text.length && /\s/.test(text[current] ?? "")) {
+    current++;
+  }
+  return current;
+}
+
+/** Returns the script at a position: the inside of a quoted string, or the rest. */
+function extractScriptAt(text: string, start: number): string {
+  const quote = text[start] ?? "";
+  if (quote === "\"" || quote === "'") {
+    let index = start + 1;
+    while (index < text.length) {
+      if (text[index] === "\\") {
+        index += 2;
+        continue;
+      }
+      if (text[index] === quote) {
+        break;
+      }
+      index++;
+    }
+    return text.slice(start + 1, index);
+  }
+  return text.slice(start).trimEnd();
+}
+
+function isWrapperFlag(base: string, token: string): boolean {
+  const lower = token.toLowerCase();
+  if (base === "cmd") {
+    return lower === "/c" || lower === "/k";
+  }
+  if (base === "pwsh" || base === "powershell") {
+    return lower === "-command" || /^-[a-z]*c$/.test(lower);
+  }
+  return /^-[a-z]*c$/.test(lower);
+}
+
+/**
+ * Finds the script argument of a wrapper shell subcommand, or null. The scan
+ * is a single linear pass over the subcommand; `env bash -c ...` works
+ * because stripPrivilegePrefix already removes a leading `env`.
+ */
+function extractWrapperScript(normalizedSubcommand: string): string | null {
+  const text = normalizedSubcommand.trimStart();
+  const base = commandWordBase(text);
+  if (!WRAPPER_SHELLS.has(base)) {
+    return null;
+  }
+  const firstToken = /^\S+/.exec(text)?.[0] ?? "";
+  let index = skipSpaces(text, firstToken.length);
+
+  if (base === "eval") {
+    return index < text.length ? extractScriptAt(text, index) : null;
+  }
+
+  while (index < text.length) {
+    const quote = text[index] ?? "";
+    let tokenValue: string;
+    let tokenEnd: number;
+    let quoted = false;
+    if (quote === "\"" || quote === "'") {
+      quoted = true;
+      let cursor = index + 1;
+      while (cursor < text.length) {
+        if (text[cursor] === "\\") {
+          cursor += 2;
+          continue;
+        }
+        if (text[cursor] === quote) {
+          break;
+        }
+        cursor++;
+      }
+      tokenValue = text.slice(index + 1, cursor);
+      tokenEnd = cursor < text.length ? cursor + 1 : cursor;
+    }
+    else {
+      let cursor = index;
+      while (cursor < text.length && !/\s/.test(text[cursor] ?? "")) {
+        cursor++;
+      }
+      tokenValue = text.slice(index, cursor);
+      tokenEnd = cursor;
+    }
+    if (!quoted && isWrapperFlag(base, tokenValue)) {
+      const scriptStart = skipSpaces(text, tokenEnd);
+      return scriptStart < text.length ? extractScriptAt(text, scriptStart) : null;
+    }
+    index = skipSpaces(text, tokenEnd);
+  }
+  return null;
+}
+
 export function findDangerousCommand(command: string): string | null {
-  if (isRecursiveForceDelete(command)) {
+  return findDangerousAtDepth(command, 0);
+}
+
+function findDangerousAtDepth(command: string, depth: number): string | null {
+  if (depth < MAX_WRAPPER_DEPTH) {
+    const wholeScript = extractWrapperScript(stripPrivilegePrefix(command));
+    if (wholeScript !== null) {
+      const finding = findDangerousAtDepth(wholeScript, depth + 1);
+      if (finding !== null) {
+        return finding;
+      }
+    }
+    for (const subcommand of command.split(COMMAND_SEPARATOR)) {
+      const script = extractWrapperScript(stripPrivilegePrefix(subcommand));
+      if (script !== null) {
+        const finding = findDangerousAtDepth(script, depth + 1);
+        if (finding !== null) {
+          return finding;
+        }
+      }
+    }
+  }
+  if (isRecursiveDelete(command)) {
     return "Recursive force delete targeting a filesystem root, home directory, or wildcard";
   }
   if (isForcePush(command)) {
@@ -288,6 +446,8 @@ export function findDangerousCommand(command: string): string | null {
       }
     }
   }
+  // echo and printf are deliberately not skipped: scanning their arguments is
+  // what stops `echo "DROP TABLE x" | psql` and `echo git push --force`.
   if (SQL_DROP.test(command)) {
     return "DROP TABLE / DATABASE / SCHEMA statement";
   }
