@@ -437,6 +437,57 @@ describe("Installer safety", () => {
     expect(await pathExists(join(fixture.target, "agents/new-agent.md"))).toBe(false);
   });
 
+  it("refuses to create folders through a parent linked outside the config root", async () => {
+    const fixture = await createFixture();
+    const outside = join(fixture.sandbox, "outside");
+    await mkdir(outside, { recursive: true });
+    await mkdir(fixture.target, { recursive: true });
+    try {
+      await symlink(outside, join(fixture.target, "skills"), "junction");
+    }
+    catch {
+      // Junction creation needs permission on some systems; skip then.
+      return;
+    }
+
+    await expect(
+      installCommand({
+        source: fixture.repo,
+        targetDir: fixture.target,
+        skipBackup: true,
+      }),
+    ).rejects.toThrow("Refusing to write outside");
+
+    expect(await readdir(outside)).toHaveLength(0);
+  });
+
+  it("still installs into new nested folders inside the config root", async () => {
+    const fixture = await createFixture();
+    await mkdir(fixture.target, { recursive: true });
+
+    await installCommand({
+      source: fixture.repo,
+      targetDir: fixture.target,
+      skipBackup: true,
+    });
+
+    expect(await pathExists(join(fixture.target, "agents/orchestrator.md"))).toBe(true);
+    expect(await pathExists(join(fixture.target, "skills/alpha/references/notes.md"))).toBe(true);
+  });
+
+  it("installs when the config root does not exist yet", async () => {
+    const fixture = await createFixture();
+    expect(await pathExists(fixture.target)).toBe(false);
+
+    await installCommand({
+      source: fixture.repo,
+      targetDir: fixture.target,
+      skipBackup: true,
+    });
+
+    expect(await pathExists(join(fixture.target, "agents/orchestrator.md"))).toBe(true);
+  });
+
   it("does not create a sibling .agents directory", async () => {
     const fixture = await createFixture();
     await installCommand({
