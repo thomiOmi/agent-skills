@@ -14,7 +14,7 @@ import { consola } from "consola";
 import { backupGlobal } from "../backup";
 import { writeConfigFile } from "./config-merge";
 import { createManifest, getManifestPath, writeManifest } from "./manifest";
-import { isNotFoundError } from "./utils";
+import { isNotFoundError, pathExists } from "./utils";
 
 export interface ExecuteInstallOptions {
   plan: InstallPlan;
@@ -109,6 +109,7 @@ async function installFile(
     throw new Error(`Missing source path for ${file.relativePath}`);
   }
 
+  await assertExistingAncestorInsideRoot(file, configRoot);
   await mkdir(dirname(file.destinationPath), { recursive: true });
   await assertParentInsideRoot(file, configRoot);
 
@@ -169,6 +170,59 @@ async function assertDeleteInsideRoot(file: PlannedFile, configRoot: string): Pr
     throw error;
   }
   await assertParentInsideRoot(file, configRoot);
+}
+
+/**
+ * Returns the deepest existing folder at or above a path.
+ *
+ * @param path Absolute folder path to inspect.
+ * @returns The first existing ancestor, or the filesystem root.
+ */
+async function findExistingAncestor(path: string): Promise<string> {
+  let current = path;
+  while (!(await pathExists(current))) {
+    const parent = dirname(current);
+    if (parent === current) {
+      return current;
+    }
+    current = parent;
+  }
+  return current;
+}
+
+/**
+ * Refuses to create directories when the deepest existing ancestor of the
+ * destination resolves outside the config root.
+ *
+ * realpath cannot resolve a folder that does not exist yet, so this check runs
+ * before mkdir against the first existing ancestor. When the config root
+ * itself is missing (first install), nothing under it exists, so no link
+ * inside the root can redirect the write and the check returns; the root is
+ * created fresh. Resolved paths are compared (not raw strings) so drive-letter
+ * case or short names do not cause false refusals.
+ *
+ * @param file Planned file whose destination is about to be written.
+ * @param configRoot Absolute OpenCode config root.
+ * @throws Error when a symlinked ancestor resolves outside the config root.
+ */
+async function assertExistingAncestorInsideRoot(file: PlannedFile, configRoot: string): Promise<void> {
+  let realRoot: string;
+  try {
+    realRoot = await realpath(configRoot);
+  }
+  catch (error) {
+    if (isNotFoundError(error)) {
+      return;
+    }
+    throw error;
+  }
+
+  const realAncestor = await realpath(await findExistingAncestor(dirname(file.destinationPath)));
+  const fromRoot = relative(realRoot, realAncestor);
+
+  if (fromRoot === ".." || fromRoot.startsWith(`..${sep}`) || isAbsolute(fromRoot)) {
+    throw new Error(`Refusing to write outside ${configRoot}: ${file.relativePath}`);
+  }
 }
 
 /**
