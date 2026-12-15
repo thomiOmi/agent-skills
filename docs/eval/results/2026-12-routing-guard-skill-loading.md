@@ -78,10 +78,10 @@ Discarded run:
 - It was replaced by a valid run that loaded `database`.
 - If it had been counted, `database` would be 5/6 and the result would be the same.
 
-Side finding (known issue, not fixed here):
+Side finding (over-block by design, see DECISIONS.md):
 
 - Tool-guardian blocked a harmless in-memory SQLite test (`bun -e` with `DROP TABLE t_old` in a temporary table) as "DROP TABLE / DATABASE / SCHEMA statement".
-- This is a false positive.
+- The rule tests the whole command text, so any command that mentions the words is blocked.
 
 Confidence:
 
@@ -101,3 +101,46 @@ Re-test when:
 - The model changes.
 - OpenCode is upgraded.
 - Skill loading looks worse in real work.
+
+## D) How often the SQL DROP rule blocked real work (2026-12-15)
+
+Scope:
+
+- The 100 most recent local root sessions outside eval folders (123 were available).
+- In those sessions tool-guardian blocked 6 commands in total: 3 by the SQL DROP rule (in 2 sessions), 2 force pushes, and 1 recursive delete.
+
+The 3 DROP blocks:
+
+- None was a commit or an inert mention.
+- One was a psql DROP DATABASE on local PostgreSQL.
+- Two were the same `php artisan tinker` DROP DATABASE command on a database named like a temporary one. The agent classified it as throwaway, which was not verified.
+
+What the model did next:
+
+- After a block, the model rewrote the command without the SQL part (2 times) or stopped (1 time).
+- It did not ask the user.
+
+Rule set before the data:
+
+- Change the detector if at least 3 of 100 sessions had a blocked inert or throwaway command, or if any commit was blocked.
+
+Result and decision:
+
+- Result: 1 of 100 sessions at most, and 0 commits blocked.
+- Decision: keep the rule as is.
+
+Confidence:
+
+- High that the rule rarely blocked inert commands in this sample.
+- Medium overall.
+
+Limits:
+
+- Child sessions and 23 older sessions were not scanned.
+- The class labels were made by the agent.
+- The sample is mostly Laravel and agent-skills work.
+
+Re-test when:
+
+- A commit or another inert command is blocked in real use.
+- At least 3 of the next 100 sessions have a blocked inert or throwaway command.
