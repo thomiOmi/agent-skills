@@ -118,7 +118,7 @@ The 3 DROP blocks:
 What the model did next:
 
 - After a block, the model rewrote the command without the SQL part (2 times) or stopped (1 time).
-- It did not ask me.
+- It did not ask the user.
 
 Rule set before the data:
 
