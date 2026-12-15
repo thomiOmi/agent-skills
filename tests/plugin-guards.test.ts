@@ -657,6 +657,27 @@ describe("Tool Guardian", () => {
     expect(findDangerousCommand("chmod -R 777 /")).toMatch(/chmod/);
   });
 
+  it("blocks SQL drops piped from echo and printf", () => {
+    // Blocked on purpose, see the comment in tool-guardian.ts.
+    expect(findDangerousCommand("echo \"DROP TABLE users\" | psql -d appdb")).toBe("DROP TABLE / DATABASE / SCHEMA statement");
+    // Blocked on purpose, see the comment in tool-guardian.ts.
+    expect(findDangerousCommand("printf 'DROP TABLE users;' | psql -d appdb")).toBe("DROP TABLE / DATABASE / SCHEMA statement");
+  });
+
+  it("blocks SQL drops in clients, wrappers, and observed call shapes", () => {
+    expect(findDangerousCommand("psql -c \"drop table users\"")).toBe("DROP TABLE / DATABASE / SCHEMA statement");
+    expect(findDangerousCommand("psql -c \"DROP SCHEMA public CASCADE\"")).toBe("DROP TABLE / DATABASE / SCHEMA statement");
+    expect(findDangerousCommand("mysql -e \"DROP DATABASE sample_db\"")).toBe("DROP TABLE / DATABASE / SCHEMA statement");
+    expect(findDangerousCommand("$psql = \"C:\\Program Files\\PostgreSQL\\17\\bin\\psql.exe\"; & $psql -h 127.0.0.1 -p 5432 -U appuser -d postgres -w -c \"DROP DATABASE sample_db\"")).toBe("DROP TABLE / DATABASE / SCHEMA statement");
+    expect(findDangerousCommand("php artisan tinker --execute 'Illuminate\\Support\\Facades\\DB::statement(\"DROP DATABASE IF EXISTS sample_audit_temp\"); echo \"dropped\".PHP_EOL;' 2>&1 | Select-Object -First 5")).toBe("DROP TABLE / DATABASE / SCHEMA statement");
+    expect(findDangerousCommand("bash -c \"psql -c 'DROP TABLE users'\"")).toBe("DROP TABLE / DATABASE / SCHEMA statement");
+  });
+
+  it("allows SQL statements that are not drops", () => {
+    expect(findDangerousCommand("psql -c \"SELECT * FROM users\"")).toBeNull();
+    expect(findDangerousCommand("psql -c \"ALTER TABLE users ADD COLUMN note TEXT\"")).toBeNull();
+  });
+
   it("blocks disk destroy and chmod root variants case-insensitively", () => {
     expect(findDangerousCommand("MKFS.ext4 /dev/sda1")).toMatch(/Disk or filesystem/);
     expect(findDangerousCommand("DD if=backup.img of=/dev/sda")).toMatch(/Disk or filesystem/);
